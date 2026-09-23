@@ -203,7 +203,14 @@ class OpenRouterTtsProvider {
         }
         const status = error instanceof OpenRouterError && error.status ? ` (HTTP ${error.status})` : '';
         const formatHint = this.formatErrorHint(error);
-        toastr.error(`${error?.message ?? error}${status}${formatHint}`, 'OpenRouter TTS Generation Failed');
+        const explanation = this.errorExplanation(error);
+        const message = String(error?.message ?? error);
+        // A timeout's message is the client's own, not OpenRouter's.
+        const fromOpenRouter = error instanceof OpenRouterError && Boolean(error.status);
+        const detail = !explanation ? message
+            : fromOpenRouter ? `${explanation} OpenRouter said: ${message}`
+                : `${explanation} ${message}`;
+        toastr.error(`${detail}${status}${formatHint}`, 'OpenRouter TTS Generation Failed');
     }
 
     //################//
@@ -485,5 +492,33 @@ class OpenRouterTtsProvider {
      */
     getRequestVoice(voiceId) {
         return voiceForRequest(voiceId, this.getSelectedModel()?.voices);
+    }
+
+    //##################//
+    //  Error messages  //
+    //##################//
+
+    /**
+     * Plain-language explanation for the errors users can act on, or '' for the rest.
+     * @param {unknown} error
+     * @returns {string}
+     */
+    errorExplanation(error) {
+        if (!(error instanceof OpenRouterError)) {
+            return '';
+        }
+        if (error.code === 'timeout') {
+            return 'OpenRouter took too long to respond. Try again, or try a shorter message.';
+        }
+        switch (error.status) {
+            case 401:
+                return 'Your OpenRouter API key is invalid. Check it in the TTS settings.';
+            case 402:
+                return 'Your OpenRouter account is out of credits. Add credits at https://openrouter.ai/credits.';
+            case 429:
+                return 'OpenRouter is rate limiting requests. Wait a moment and try again.';
+            default:
+                return '';
+        }
     }
 }

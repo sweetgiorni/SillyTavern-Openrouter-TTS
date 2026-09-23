@@ -40,10 +40,28 @@ export class OpenRouterError extends Error {
  * @param {object} [options]
  * @param {typeof fetch} [options.fetch] Fetch implementation (defaults to the global one)
  * @param {string} [options.baseUrl] API base URL
+ * @param {number} [options.timeoutMs] Per-attempt timeout for speech requests, in milliseconds (0 disables it)
+ * @param {number} [options.retries] How many times a retryable speech request failure is retried
+ * @param {number} [options.retryBaseDelayMs] Backoff before the first retry; doubles on each retry
+ * @param {number} [options.maxRetryAfterMs] Longest `Retry-After` worth waiting for; longer ones fail at once
+ * @param {(ms: number) => Promise<void>} [options.sleep] Delay function used between retries
+ * @param {() => number} [options.random] Random source in [0, 1) for backoff jitter
+ * @param {() => number} [options.now] Clock in epoch milliseconds, for HTTP-date `Retry-After` values
  */
-export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_BASE_URL } = {}) {
+export function createOpenRouterClient({
+    fetch: fetchImpl,
+    baseUrl = OPENROUTER_BASE_URL,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    retries = DEFAULT_RETRIES,
+    retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
+    maxRetryAfterMs = DEFAULT_MAX_RETRY_AFTER_MS,
+    sleep = defaultSleep,
+    random = Math.random,
+    now = Date.now,
+} = {}) {
     const doFetch = fetchImpl ?? ((...args) => globalThis.fetch(...args));
     const base = baseUrl.replace(/\/+$/, '');
+    const retryOptions = { retries, baseDelayMs: retryBaseDelayMs, maxRetryAfterMs, sleep, random };
 
     /**
      * Synthesize speech.
@@ -57,6 +75,7 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
      * @param {string} [request.format] Output format sent as `response_format` (always sent; OpenRouter defaults to pcm)
      * @param {number} [request.pcmSampleRate] Sample rate for PCM responses whose Content-Type states none
      * @returns {Promise<Response>} The audio response (2xx only); PCM comes back wrapped as WAV
+     * @throws {OpenRouterError} On HTTP errors (after retries), timeouts, network errors, empty audio or a format mismatch
      */
     async function synthesize({ apiKey, model, input, voice, speed, providerOptions, format = 'mp3', pcmSampleRate = DEFAULT_PCM_SAMPLE_RATE }) {
         if (!apiKey) {
@@ -81,7 +100,7 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
             body.provider = providerOptions;
         }
 
-        const response = await doFetch(`${base}/audio/speech`, {
+        const init = {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${apiKey}`,
@@ -89,13 +108,27 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
                 ...ATTRIBUTION_HEADERS,
             },
             body: JSON.stringify(body),
-        });
+        };
 
-        if (!response.ok) {
-            throw new OpenRouterError(await readErrorMessage(response), { status: response.status });
-        }
+        return await withRetries(() => withTimeout(timeoutMs, async signal => {
+            let response;
+            try {
+                response = await doFetch(`${base}/audio/speech`, { ...init, signal });
+            } catch (error) {
+                throw networkError(error);
+            }
 
-        return await toPlayableResponse(response, { pcmSampleRate });
+            if (!response.ok) {
+                throw await httpError(response, now);
+            }
+
+            const generationId = response.headers.get('X-Generation-Id');
+            if (generationId) {
+                console.debug(`OpenRouter TTS: generation ${generationId} (model ${model}, voice ${voice || '(default)'}, format ${body.response_format})`);
+            }
+
+            return await toPlayableResponse(response, { format: body.response_format, pcmSampleRate });
+        }), retryOptions);
     }
 
     //#####################//
@@ -110,11 +143,19 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
      * @returns {Promise<SpeechModel[]>} Models sorted by id
      */
     async function listSpeechModels({ signal } = {}) {
-        const response = await doFetch(`${base}/models?output_modalities=speech`, {
-            method: 'GET',
-            headers: { 'Accept': 'application/json' },
-            signal,
-        });
+        let response;
+        try {
+            response = await doFetch(`${base}/models?output_modalities=speech`, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' },
+                signal,
+            });
+        } catch (error) {
+            if (error?.name === 'TimeoutError') {
+                throw new OpenRouterError('OpenRouter did not return the model catalogue in time.', { code: 'timeout' });
+            }
+            throw error;
+        }
 
         if (!response.ok) {
             throw new OpenRouterError(await readErrorMessage(response), { status: response.status });
@@ -233,6 +274,16 @@ const FORMAT_MIME = {
     flac: 'audio/flac',
     aac: 'audio/aac',
     pcm: 'audio/pcm',
+};
+
+/** Requested output format mapped to the container the sniffer reports for it. */
+const REQUESTED_FORMAT_SNIFF = {
+    mp3: 'mp3',
+    wav: 'wav',
+    opus: 'ogg',
+    flac: 'flac',
+    aac: 'aac',
+    pcm: 'pcm',
 };
 
 /** Content-Type MIME types (lowercase) mapped to the sniffed format they denote. */
@@ -354,23 +405,41 @@ export function pcmToWav(bytes, { sampleRate, channels = 1, bitsPerSample = 16 }
 }
 
 /**
- * Make a successful speech response playable by an `<audio>` element:
- * PCM is wrapped as WAV, and a Content-Type that disagrees with the sniffed
- * container is corrected. Otherwise the upstream response is returned as is.
+ * Validate a successful speech response and make it playable by an `<audio>`
+ * element: PCM is wrapped as WAV, and a Content-Type that disagrees with the
+ * sniffed container is corrected. Otherwise the upstream response is returned as is.
  * @param {Response} response Successful upstream response
  * @param {object} options
+ * @param {string} [options.format] Requested output format, checked against the header and bytes
  * @param {number} [options.pcmSampleRate] Fallback PCM sample rate
  * @returns {Promise<Response>}
+ * @throws {OpenRouterError} 'empty_audio' for an empty body; 'mismatch' when both the
+ *   Content-Type and the bytes disagree with the requested format
  */
-async function toPlayableResponse(response, { pcmSampleRate }) {
+async function toPlayableResponse(response, { format, pcmSampleRate }) {
     const bytes = new Uint8Array(await response.clone().arrayBuffer());
     if (bytes.length === 0) {
-        return response;
+        throw new OpenRouterError('OpenRouter returned no audio.', { status: response.status, code: 'empty_audio' });
     }
 
     const contentType = parseAudioContentType(response.headers.get('Content-Type'));
     const declared = MIME_FORMAT[contentType.mime];
     const sniffed = sniffAudioFormat(bytes);
+
+    // Only a disagreement from both sources is a mismatch. The sniffer's 'pcm'
+    // means "no known header", so it can't contradict audio/pcm or a pcm request.
+    const expected = REQUESTED_FORMAT_SNIFF[format];
+    if (expected) {
+        const headerDisagrees = declared !== expected;
+        const bytesDisagree = sniffed !== expected && !(sniffed === 'pcm' && (declared === 'pcm' || expected === 'pcm'));
+        if (headerDisagrees && bytesDisagree) {
+            const got = sniffed === 'pcm' ? 'unrecognised data' : `${sniffed} audio`;
+            throw new OpenRouterError(
+                `OpenRouter returned ${got} (Content-Type "${contentType.mime || 'none'}") instead of the requested ${format}.`,
+                { status: response.status, code: 'mismatch' },
+            );
+        }
+    }
 
     // The sniffer's 'pcm' only means "no known header", so trust it only when
     // the Content-Type agrees or doesn't name a known container.
@@ -404,6 +473,151 @@ function rebuildResponse(response, body, mime) {
     headers.delete('Content-Length');
     headers.delete('Content-Encoding');
     return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
+//#################################//
+//  Timeouts and retries           //
+//#################################//
+
+/** Default per-attempt timeout for speech requests. */
+export const DEFAULT_TIMEOUT_MS = 60000;
+
+/** Default number of retries after the first attempt. */
+export const DEFAULT_RETRIES = 2;
+
+/** Default backoff before the first retry; doubled for each further retry. */
+export const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+
+/** Default longest `Retry-After` the client will wait for. */
+export const DEFAULT_MAX_RETRY_AFTER_MS = 30000;
+
+/** HTTP statuses worth retrying: rate limits and transient upstream failures. */
+export const RETRYABLE_STATUSES = new Set([429, 502, 503, 524, 529]);
+
+/**
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function defaultSleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Parse a `Retry-After` header: delta seconds or an HTTP-date.
+ * @param {string|null|undefined} header
+ * @param {() => number} [now] Clock in epoch milliseconds
+ * @returns {number | undefined} Delay in milliseconds (never negative), or undefined when absent or invalid
+ */
+export function parseRetryAfter(header, now = Date.now) {
+    const text = String(header ?? '').trim();
+    if (!text) {
+        return undefined;
+    }
+    if (/^\d+(\.\d+)?$/.test(text)) {
+        return Math.round(Number(text) * 1000);
+    }
+    // An HTTP-date always names a day and month; this also stops Date.parse reading '-5' as a year.
+    const date = /[a-z]/i.test(text) ? Date.parse(text) : NaN;
+    if (Number.isNaN(date)) {
+        return undefined;
+    }
+    return Math.max(0, date - now());
+}
+
+/**
+ * Build the error for a non-2xx response, remembering any `Retry-After`.
+ * @param {Response} response
+ * @param {() => number} now
+ * @returns {Promise<OpenRouterError>}
+ */
+async function httpError(response, now) {
+    const error = new OpenRouterError(await readErrorMessage(response), { status: response.status });
+    error.retryAfterMs = parseRetryAfter(response.headers.get('Retry-After'), now);
+    return error;
+}
+
+/**
+ * Wrap a fetch failure (no response at all) as a retryable network error.
+ * @param {unknown} error
+ * @returns {OpenRouterError}
+ */
+function networkError(error) {
+    if (error instanceof OpenRouterError) {
+        return error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    return new OpenRouterError(`Could not reach OpenRouter: ${reason}`, { code: 'network' });
+}
+
+/**
+ * Run one request attempt with a deadline. The attempt's signal is aborted on
+ * timeout, and the attempt is abandoned even if the fetch ignores the signal.
+ * @template T
+ * @param {number} timeoutMs Deadline in milliseconds; 0 or less disables it
+ * @param {(signal: AbortSignal) => Promise<T>} attempt
+ * @returns {Promise<T>}
+ * @throws {OpenRouterError} 'timeout' when the deadline passes
+ */
+async function withTimeout(timeoutMs, attempt) {
+    const controller = new AbortController();
+    if (!(timeoutMs > 0)) {
+        return await attempt(controller.signal);
+    }
+
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            const error = new OpenRouterError(`OpenRouter did not respond within ${Math.round(timeoutMs / 1000)} s.`, { code: 'timeout' });
+            controller.abort(error);
+            reject(error);
+        }, timeoutMs);
+    });
+    try {
+        return await Promise.race([attempt(controller.signal), deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean} True for retryable statuses and network errors
+ */
+function isRetryable(error) {
+    return error instanceof OpenRouterError
+        && (RETRYABLE_STATUSES.has(error.status) || error.code === 'network');
+}
+
+/**
+ * Run an attempt, retrying retryable failures with exponential backoff plus
+ * jitter, or after the server's `Retry-After` when it gives one.
+ * @template T
+ * @param {() => Promise<T>} attempt
+ * @param {object} options
+ * @param {number} options.retries Retries after the first attempt
+ * @param {number} options.baseDelayMs Backoff before the first retry
+ * @param {number} options.maxRetryAfterMs Longest `Retry-After` worth waiting for
+ * @param {(ms: number) => Promise<void>} options.sleep
+ * @param {() => number} options.random
+ * @returns {Promise<T>}
+ */
+async function withRetries(attempt, { retries, baseDelayMs, maxRetryAfterMs, sleep, random }) {
+    for (let retry = 0; ; retry++) {
+        try {
+            return await attempt();
+        } catch (error) {
+            if (retry >= retries || !isRetryable(error)) {
+                throw error;
+            }
+            const retryAfter = error.retryAfterMs;
+            if (retryAfter !== undefined && retryAfter > maxRetryAfterMs) {
+                throw error;
+            }
+            const delay = retryAfter ?? baseDelayMs * 2 ** retry + Math.floor(random() * baseDelayMs);
+            console.warn(`OpenRouter TTS: ${error.status ? `HTTP ${error.status}` : error.code}, retrying in ${delay} ms (${retry + 1}/${retries}).`);
+            await sleep(delay);
+        }
+    }
 }
 
 //#####################//
