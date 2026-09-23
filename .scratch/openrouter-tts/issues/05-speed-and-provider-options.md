@@ -4,9 +4,9 @@
 
 **Blocked by:** 01.
 
-**Status:** ready-for-agent
+**Status:** in-progress (manual SillyTavern check pending)
 
-- [ ] The speed setting persists and is clamped to 0.25–4. `speed` is sent only when it isn't 1.
-- [ ] The provider options field is parsed on change. Invalid JSON or a non-object value marks the field invalid inline and is left out of requests.
-- [ ] Valid options are sent unchanged as `provider`. Empty means the field is omitted.
-- [ ] Client tests cover speed included/omitted and provider options passthrough/omission.
+- [x] The speed setting persists and is clamped to 0.25–4. `speed` is sent only when it isn't 1.
+- [x] The provider options field is parsed on change. Invalid JSON or a non-object value marks the field invalid inline and is left out of requests.
+- [x] Valid options are sent unchanged as `provider`. Empty means the field is omitted.
+- [x] Client tests cover speed included/omitted and provider options passthrough/omission.

@@ -1,5 +1,5 @@
 import { getPreviewString, saveTtsProviderSettings } from '../../tts/index.js';
-import { createOpenRouterClient, OpenRouterError } from './openrouter-client.js';
+import { clampSpeed, createOpenRouterClient, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED, OpenRouterError, parseProviderOptions } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -21,6 +21,8 @@ class OpenRouterTtsProvider {
         model: 'hexgrad/kokoro-82m',
         customVoices: 'af_heart, af_bella, am_adam, bf_emma, bm_george',
         voiceMap: {},
+        speed: DEFAULT_SPEED,
+        providerOptions: '',
     };
 
     get settingsHtml() {
@@ -38,6 +40,13 @@ class OpenRouterTtsProvider {
                 <a href="https://openrouter.ai/models?output_modalities=speech" target="_blank" rel="noopener noreferrer">OpenRouter</a>.
                 Click the refresh button below after changing voices.
             </small>
+            <label for="openrouter_tts_speed">Speed</label>
+            <input id="openrouter_tts_speed" type="number" class="text_pole" min="${MIN_SPEED}" max="${MAX_SPEED}" step="0.05"/>
+            <small>${MIN_SPEED}–${MAX_SPEED}, default ${DEFAULT_SPEED}. Some providers ignore speed or accept a narrower range (e.g. MAI-Voice-2 only accepts 0.5–2.0).</small>
+            <label for="openrouter_tts_provider_options">Provider options (advanced, JSON)</label>
+            <textarea id="openrouter_tts_provider_options" class="text_pole" rows="3" placeholder='{ "options": { "openai": { "instructions": "Speak warmly" } } }'></textarea>
+            <small id="openrouter_tts_provider_options_error" class="openrouter_tts_error" style="display: none;"></small>
+            <small>Sent as the request's <code>provider</code> object. Leave empty to omit it.</small>
         </div>`;
     }
 
@@ -59,6 +68,7 @@ class OpenRouterTtsProvider {
         $('#openrouter_tts_model').val(this.settings.model);
         $('#openrouter_tts_voices').val(this.settings.customVoices);
         $('#openrouter_tts_api_key, #openrouter_tts_model, #openrouter_tts_voices').on('input', () => this.onSettingsChange());
+        this.loadSpeedAndProviderOptions();
 
         await this.checkReady();
         console.debug(`${LOG_PREFIX} settings loaded`);
@@ -120,6 +130,8 @@ class OpenRouterTtsProvider {
                 model: this.settings.model,
                 input: text,
                 voice: voiceId,
+                speed: this.settings.speed,
+                providerOptions: this.getProviderOptions(),
             });
         } catch (error) {
             this.reportError(error);
@@ -154,5 +166,62 @@ class OpenRouterTtsProvider {
         }
         const status = error instanceof OpenRouterError && error.status ? ` (HTTP ${error.status})` : '';
         toastr.error(`${error?.message ?? error}${status}`, 'OpenRouter TTS Generation Failed');
+    }
+
+    //###############################//
+    //  Speed and provider options   //
+    //###############################//
+
+    /**
+     * Normalise the stored speed and provider options, fill their inputs and bind change handlers.
+     */
+    loadSpeedAndProviderOptions() {
+        this.settings.speed = clampSpeed(this.settings.speed);
+        this.settings.providerOptions = String(this.settings.providerOptions ?? '');
+
+        $('#openrouter_tts_speed').val(this.settings.speed);
+        $('#openrouter_tts_provider_options').val(this.settings.providerOptions);
+        this.showProviderOptionsValidity();
+
+        $('#openrouter_tts_speed').on('change', () => this.onSpeedChange());
+        $('#openrouter_tts_provider_options').on('change', () => this.onProviderOptionsChange());
+    }
+
+    /**
+     * Clamp and save the speed, writing the clamped value back to the input.
+     */
+    onSpeedChange() {
+        this.settings.speed = clampSpeed($('#openrouter_tts_speed').val());
+        $('#openrouter_tts_speed').val(this.settings.speed);
+        saveTtsProviderSettings();
+    }
+
+    /**
+     * Save the raw provider options text and flag it inline if it doesn't parse to an object.
+     */
+    onProviderOptionsChange() {
+        this.settings.providerOptions = String($('#openrouter_tts_provider_options').val() ?? '');
+        this.showProviderOptionsValidity();
+        saveTtsProviderSettings();
+    }
+
+    /**
+     * Mark the provider options field valid or invalid based on the saved text.
+     */
+    showProviderOptionsValidity() {
+        const result = parseProviderOptions(this.settings.providerOptions);
+        $('#openrouter_tts_provider_options').toggleClass('openrouter_tts_invalid', !result.ok);
+        $('#openrouter_tts_provider_options_error')
+            .text(result.ok ? '' : `${result.error} These options are not sent.`)
+            .toggle(!result.ok);
+    }
+
+    /**
+     * Parsed provider options for a request, or undefined when empty or invalid.
+     * @returns {object | undefined}
+     */
+    getProviderOptions() {
+        const result = parseProviderOptions(this.settings?.providerOptions);
+        return result.ok ? result.value : undefined;
     }
 }

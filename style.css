@@ -13,3 +13,13 @@
 .openrouter_tts_settings small {
     opacity: 0.7;
 }
+
+.openrouter_tts_settings .openrouter_tts_invalid {
+    border-color: var(--warning, #c33);
+    outline: 1px solid var(--warning, #c33);
+}
+
+.openrouter_tts_settings .openrouter_tts_error {
+    color: var(--warning, #c33);
+    opacity: 1;
+}
