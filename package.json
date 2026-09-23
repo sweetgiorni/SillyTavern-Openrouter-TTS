@@ -1,0 +1,11 @@
+{
+    "name": "sillytavern-openrouter-tts",
+    "version": "0.1.0",
+    "private": true,
+    "description": "OpenRouter text-to-speech provider for SillyTavern",
+    "type": "module",
+    "scripts": {
+        "test": "node --test"
+    },
+    "license": "MIT"
+}

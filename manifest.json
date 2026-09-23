@@ -1,0 +1,15 @@
+{
+    "display_name": "OpenRouter TTS",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Ocyris",
+    "version": "0.1.0",
+    "homePage": "",
+    "auto_update": true,
+    "hooks": {
+        "activate": "init"
+    }
+}

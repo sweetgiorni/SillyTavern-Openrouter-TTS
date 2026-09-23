@@ -1,0 +1,13 @@
+# 03: Custom voices, models without voices, and preview language
+
+**What to build:** A "custom voices" field (comma-separated) adds voice IDs the catalogue omits. Models that report no voices (e.g. Fish Audio) tell the user to enter one there. A best-effort "default" entry that sends no `voice` field is also offered, flagged as possibly failing, since OpenRouter treats `voice` as required unless the provider documents a default. Voice previews use a language guessed from the voice ID.
+
+**Blocked by:** 02.
+
+**Status:** ready-for-agent
+
+- [ ] Custom voices are merged with the model's voices and deduplicated, and the merged list persists.
+- [ ] For a model with no voices, the settings show a hint to add custom voices. The voice list holds the custom voices plus the `default` entry, and `default` omits `voice` from the request.
+- [ ] The client's `guessLanguage(voiceId)` handles `en-US-Harper:MAI-Voice-2`, `aura-2-agathe-fr`, `English_radiant_girl`, `af_bella` and `Zephyr`, falling back to `en`.
+- [ ] Preview uses SillyTavern's preview string for the guessed language.
+- [ ] Client tests cover `guessLanguage` on the cases above.

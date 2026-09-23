@@ -1,0 +1,15 @@
+.openrouter_tts_settings {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 5px;
+}
+
+.openrouter_tts_settings label {
+    font-weight: bold;
+    margin-top: 5px;
+}
+
+.openrouter_tts_settings small {
+    opacity: 0.7;
+}
