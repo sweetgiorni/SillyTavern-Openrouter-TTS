@@ -1,5 +1,5 @@
 import { getPreviewString, saveTtsProviderSettings } from '../../tts/index.js';
-import { clampSpeed, createOpenRouterClient, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED, OpenRouterError, parseProviderOptions } from './openrouter-client.js';
+import { clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -20,6 +20,8 @@ class OpenRouterTtsProvider {
         apiKey: '',
         model: 'hexgrad/kokoro-82m',
         customVoices: 'af_heart, af_bella, am_adam, bf_emma, bm_george',
+        responseFormat: 'mp3',
+        pcmSampleRate: DEFAULT_PCM_SAMPLE_RATE,
         voiceMap: {},
         speed: DEFAULT_SPEED,
         providerOptions: '',
@@ -35,6 +37,12 @@ class OpenRouterTtsProvider {
             <input id="openrouter_tts_model" type="text" class="text_pole" maxlength="200" placeholder="${this.defaultSettings.model}"/>
             <label for="openrouter_tts_voices">Voices (comma separated)</label>
             <input id="openrouter_tts_voices" type="text" class="text_pole" placeholder="${this.defaultSettings.customVoices}"/>
+            <label for="openrouter_tts_format">Output format</label>
+            <select id="openrouter_tts_format" class="text_pole">${this.formatOptionsHtml()}</select>
+            <small>Format support varies by model. If a model rejects a format, try mp3.</small>
+            <label for="openrouter_tts_pcm_sample_rate">PCM sample rate (Hz)</label>
+            <input id="openrouter_tts_pcm_sample_rate" type="number" class="text_pole" min="8000" max="192000" step="1" placeholder="${DEFAULT_PCM_SAMPLE_RATE}"/>
+            <small>Used for pcm output when OpenRouter doesn't state the rate.</small>
             <small>
                 Speech models and their voices are listed on
                 <a href="https://openrouter.ai/models?output_modalities=speech" target="_blank" rel="noopener noreferrer">OpenRouter</a>.
@@ -69,6 +77,7 @@ class OpenRouterTtsProvider {
         $('#openrouter_tts_voices').val(this.settings.customVoices);
         $('#openrouter_tts_api_key, #openrouter_tts_model, #openrouter_tts_voices').on('input', () => this.onSettingsChange());
         this.loadSpeedAndProviderOptions();
+        this.loadFormatSettings();
 
         await this.checkReady();
         console.debug(`${LOG_PREFIX} settings loaded`);
@@ -132,6 +141,8 @@ class OpenRouterTtsProvider {
                 voice: voiceId,
                 speed: this.settings.speed,
                 providerOptions: this.getProviderOptions(),
+                format: this.settings.responseFormat,
+                pcmSampleRate: this.settings.pcmSampleRate,
             });
         } catch (error) {
             this.reportError(error);
@@ -165,7 +176,80 @@ class OpenRouterTtsProvider {
             return;
         }
         const status = error instanceof OpenRouterError && error.status ? ` (HTTP ${error.status})` : '';
-        toastr.error(`${error?.message ?? error}${status}`, 'OpenRouter TTS Generation Failed');
+        const formatHint = this.formatErrorHint(error);
+        toastr.error(`${error?.message ?? error}${status}${formatHint}`, 'OpenRouter TTS Generation Failed');
+    }
+
+    //################//
+    // Output format  //
+    //################//
+
+    /**
+     * Build the output-format <option> list, marking formats this browser can't play.
+     * PCM is wrapped as WAV before playback, so it is checked as WAV.
+     * @returns {string} HTML option elements
+     */
+    formatOptionsHtml() {
+        const playbackMime = {
+            mp3: 'audio/mpeg',
+            wav: 'audio/wav',
+            pcm: 'audio/wav',
+            opus: 'audio/ogg; codecs="opus"',
+            aac: 'audio/aac',
+            flac: 'audio/flac',
+        };
+        return OUTPUT_FORMATS.map(format => {
+            const playable = this.audioElement.canPlayType(playbackMime[format]) !== '';
+            const label = playable ? format : `${format} (browser can't play)`;
+            return `<option value="${format}">${label}</option>`;
+        }).join('');
+    }
+
+    /**
+     * Normalise the format settings, fill their inputs and bind change handlers.
+     */
+    loadFormatSettings() {
+        if (!OUTPUT_FORMATS.includes(this.settings.responseFormat)) {
+            this.settings.responseFormat = this.defaultSettings.responseFormat;
+        }
+        this.settings.pcmSampleRate = this.parseSampleRate(this.settings.pcmSampleRate);
+
+        $('#openrouter_tts_format').val(this.settings.responseFormat);
+        $('#openrouter_tts_pcm_sample_rate').val(this.settings.pcmSampleRate);
+        $('#openrouter_tts_format').on('change', () => this.onFormatSettingsChange());
+        $('#openrouter_tts_pcm_sample_rate').on('input', () => this.onFormatSettingsChange());
+    }
+
+    /**
+     * Read the format settings from the UI and save them.
+     */
+    onFormatSettingsChange() {
+        const format = String($('#openrouter_tts_format').val() ?? '');
+        this.settings.responseFormat = OUTPUT_FORMATS.includes(format) ? format : this.defaultSettings.responseFormat;
+        this.settings.pcmSampleRate = this.parseSampleRate($('#openrouter_tts_pcm_sample_rate').val());
+        saveTtsProviderSettings();
+    }
+
+    /**
+     * @param {unknown} value Raw sample-rate input
+     * @returns {number} A positive integer rate, or the default
+     */
+    parseSampleRate(value) {
+        const rate = Number(value);
+        return Number.isInteger(rate) && rate > 0 ? rate : DEFAULT_PCM_SAMPLE_RATE;
+    }
+
+    /**
+     * Suggest mp3 when a non-mp3 format request is rejected with a 400.
+     * @param {unknown} error
+     * @returns {string} Hint to append to the toast, or ''
+     */
+    formatErrorHint(error) {
+        const format = this.settings?.responseFormat;
+        if (error instanceof OpenRouterError && error.status === 400 && format && format !== 'mp3') {
+            return `. This model may not support ${format}. Try mp3.`;
+        }
+        return '';
     }
 
     //###############################//
