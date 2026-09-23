@@ -88,7 +88,39 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
         return response;
     }
 
-    return { synthesize };
+    //#####################//
+    //  Model catalogue    //
+    //#####################//
+
+    /**
+     * List OpenRouter's speech-output models from the public catalogue.
+     * No auth header is sent: the catalogue is public.
+     * @param {object} [options]
+     * @param {AbortSignal} [options.signal] Optional abort signal (e.g. a timeout)
+     * @returns {Promise<SpeechModel[]>} Models sorted by id
+     */
+    async function listSpeechModels({ signal } = {}) {
+        const response = await doFetch(`${base}/models?output_modalities=speech`, {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' },
+            signal,
+        });
+
+        if (!response.ok) {
+            throw new OpenRouterError(await readErrorMessage(response), { status: response.status });
+        }
+
+        let json;
+        try {
+            json = await response.json();
+        } catch {
+            throw new OpenRouterError('OpenRouter returned an unreadable model catalogue.', { status: response.status, code: 'bad_catalogue' });
+        }
+
+        return parseSpeechModels(json);
+    }
+
+    return { synthesize, listSpeechModels };
 }
 
 /**
@@ -116,4 +148,63 @@ async function readErrorMessage(response) {
     }
 
     return text.trim() || response.statusText || `HTTP ${response.status}`;
+}
+
+//#####################//
+//  Model catalogue    //
+//#####################//
+
+/**
+ * @typedef {object} SpeechModel
+ * @property {string} id Model id, e.g. 'hexgrad/kokoro-82m'
+ * @property {string} name Display name (falls back to the id)
+ * @property {number | null} pricePerChar Price in USD per input character, or null when unknown
+ * @property {boolean} isFree True when the price is zero or the id ends in ':free'
+ * @property {string[] | null} voices The model's `supported_voices`, or null when none are reported
+ */
+
+/**
+ * Parse a `GET /models` response body into speech models, sorted by id.
+ * Tolerates missing fields; entries without an id are skipped.
+ * @param {any} json Response body, `{ data: [...] }`
+ * @returns {SpeechModel[]}
+ */
+export function parseSpeechModels(json) {
+    const entries = Array.isArray(json?.data) ? json.data : [];
+    const models = [];
+    for (const entry of entries) {
+        const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+        if (!id) {
+            continue;
+        }
+        const price = Number.parseFloat(entry?.pricing?.prompt);
+        const pricePerChar = Number.isFinite(price) && price >= 0 ? price : null;
+        const voices = Array.isArray(entry?.supported_voices)
+            ? [...new Set(entry.supported_voices.filter(voice => typeof voice === 'string' && voice.trim()).map(voice => voice.trim()))]
+            : [];
+        models.push({
+            id,
+            name: typeof entry?.name === 'string' && entry.name.trim() ? entry.name.trim() : id,
+            pricePerChar,
+            isFree: pricePerChar === 0 || id.endsWith(':free'),
+            voices: voices.length > 0 ? voices : null,
+        });
+    }
+    return models.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
+ * Format a model's price per 1,000 characters, e.g. '$0.004 / 1K chars' or 'free'.
+ * @param {Pick<SpeechModel, 'pricePerChar' | 'isFree'>} model
+ * @returns {string}
+ */
+export function formatPricePer1kChars(model) {
+    if (model?.isFree) {
+        return 'free';
+    }
+    if (typeof model?.pricePerChar !== 'number' || !Number.isFinite(model.pricePerChar)) {
+        return 'price unknown';
+    }
+    const per1k = Number((model.pricePerChar * 1000).toPrecision(3));
+    return `$${per1k} / 1K chars`;
 }
