@@ -23,3 +23,20 @@
     color: var(--warning, #c33);
     opacity: 1;
 }
+
+.openrouter_tts_settings .openrouter_tts_model_voices summary {
+    cursor: pointer;
+    font-size: smaller;
+    opacity: 0.7;
+}
+
+.openrouter_tts_settings .openrouter_tts_model_voices_list {
+    display: block;
+    max-height: 8em;
+    overflow-y: auto;
+    word-break: break-word;
+}
+
+.openrouter_tts_settings .openrouter_tts_hint {
+    opacity: 1;
+}

@@ -464,3 +464,193 @@ export function formatPricePer1kChars(model) {
     const per1k = Number((model.pricePerChar * 1000).toPrecision(3));
     return `$${per1k} / 1K chars`;
 }
+
+//##################################//
+//  Voices and preview language     //
+//##################################//
+
+/** Voice id offered for models that report no voices; synthesizing with it omits `voice`. */
+export const DEFAULT_VOICE_ID = 'default';
+
+/** Language tag used when a voice id gives no hint. */
+export const FALLBACK_LANGUAGE = 'en-US';
+
+/** Custom voices shipped as the default before ticket 03; cleared on load. */
+export const LEGACY_DEFAULT_CUSTOM_VOICES = 'af_heart, af_bella, am_adam, bf_emma, bm_george';
+
+/** Language subtags mapped to the tag SillyTavern's getPreviewString knows for them. */
+const LANGUAGE_TAGS = {
+    en: 'en-US',
+    fr: 'fr-FR',
+    de: 'de-DE',
+    it: 'it-IT',
+    es: 'es-ES',
+    ru: 'ru-RU',
+    pt: 'pt-BR',
+    uk: 'uk-UA',
+    pl: 'pl-PL',
+    cs: 'cs-CZ',
+    sk: 'sk-SK',
+    hu: 'hu-HU',
+    tr: 'tr-TR',
+    nl: 'nl-NL',
+    sv: 'sv-SE',
+    da: 'da-DK',
+    ja: 'ja-JP',
+    ko: 'ko-KR',
+    zh: 'zh-CN',
+    ro: 'ro-RO',
+    bg: 'bg-BG',
+    el: 'el-GR',
+    fi: 'fi-FI',
+    he: 'he-IL',
+    id: 'id-ID',
+    ms: 'ms-MY',
+    th: 'th-TH',
+    vi: 'vi-VN',
+    ar: 'ar-SA',
+    hi: 'hi-IN',
+};
+
+/** Full tags SillyTavern has a preview string for, beyond each language's default region. */
+const EXTRA_PREVIEW_TAGS = new Set(['en-GB', 'es-MX']);
+
+/**
+ * Whole tokens of a voice id (split on anything but letters and digits) that name a
+ * language or region. Two-letter codes are limited to ones unlikely to be name parts.
+ */
+const TOKEN_TAGS = {
+    en: 'en-US', us: 'en-US', american: 'en-US', english: 'en-US',
+    gb: 'en-GB', british: 'en-GB',
+    fr: 'fr-FR', french: 'fr-FR',
+    de: 'de-DE', german: 'de-DE',
+    it: 'it-IT', italian: 'it-IT',
+    es: 'es-ES', spanish: 'es-ES',
+    pt: 'pt-BR', portuguese: 'pt-BR',
+    ru: 'ru-RU', russian: 'ru-RU',
+    ja: 'ja-JP', jp: 'ja-JP', japanese: 'ja-JP',
+    zh: 'zh-CN', cn: 'zh-CN', chinese: 'zh-CN', mandarin: 'zh-CN', cantonese: 'zh-CN',
+    ko: 'ko-KR', kr: 'ko-KR', korean: 'ko-KR',
+    hi: 'hi-IN', hindi: 'hi-IN',
+    nl: 'nl-NL', dutch: 'nl-NL',
+    pl: 'pl-PL', polish: 'pl-PL',
+    tr: 'tr-TR', turkish: 'tr-TR',
+    sv: 'sv-SE', swedish: 'sv-SE',
+    da: 'da-DK', danish: 'da-DK',
+    fi: 'fi-FI', finnish: 'fi-FI',
+    cs: 'cs-CZ', czech: 'cs-CZ',
+    ukrainian: 'uk-UA',
+    hungarian: 'hu-HU',
+    romanian: 'ro-RO',
+    bulgarian: 'bg-BG',
+    greek: 'el-GR',
+    hebrew: 'he-IL',
+    indonesian: 'id-ID',
+    malay: 'ms-MY',
+    thai: 'th-TH',
+    vi: 'vi-VN', vietnamese: 'vi-VN',
+    ar: 'ar-SA', arabic: 'ar-SA',
+};
+
+/** Kokoro's first voice-id letter (the `a` in `af_bella`) mapped to its language. */
+const KOKORO_LANGUAGE_TAGS = {
+    a: 'en-US',
+    b: 'en-GB',
+    e: 'es-ES',
+    f: 'fr-FR',
+    h: 'hi-IN',
+    i: 'it-IT',
+    j: 'ja-JP',
+    p: 'pt-BR',
+    z: 'zh-CN',
+};
+
+/**
+ * Guess a voice's language from its id, as a tag SillyTavern's getPreviewString knows
+ * (e.g. 'en-US', 'en-GB', 'fr-FR'). Pure; falls back to FALLBACK_LANGUAGE.
+ *
+ * Tries, in order: a leading BCP-47 tag ('en-US-Harper:MAI-Voice-2'), a Kokoro id
+ * ('af_bella', 'bf_emma'), then any whole token naming a language or region
+ * ('aura-2-agathe-fr', 'English_radiant_girl', 'flux-alexis-en', 'gb_oliver').
+ * @param {string} voiceId Voice id
+ * @returns {string} Language tag
+ */
+export function guessLanguage(voiceId) {
+    const id = String(voiceId ?? '').trim();
+
+    const bcp47 = /^([a-z]{2})[-_]([a-z]{2})(?![a-z])/i.exec(id);
+    if (bcp47) {
+        const language = bcp47[1].toLowerCase();
+        const tag = `${language}-${bcp47[2].toUpperCase()}`;
+        if (EXTRA_PREVIEW_TAGS.has(tag)) {
+            return tag;
+        }
+        if (Object.hasOwn(LANGUAGE_TAGS, language)) {
+            return LANGUAGE_TAGS[language];
+        }
+    }
+
+    const kokoro = /^([abefhijpz])[fm]_/i.exec(id);
+    if (kokoro) {
+        return KOKORO_LANGUAGE_TAGS[kokoro[1].toLowerCase()];
+    }
+
+    for (const token of id.toLowerCase().split(/[^a-z0-9]+/)) {
+        if (Object.hasOwn(TOKEN_TAGS, token)) {
+            return TOKEN_TAGS[token];
+        }
+    }
+    return FALLBACK_LANGUAGE;
+}
+
+/**
+ * Split the comma-separated custom voices text into trimmed, non-empty, unique ids.
+ * @param {string} text Raw custom voices text
+ * @returns {string[]}
+ */
+export function parseCustomVoices(text) {
+    const ids = String(text ?? '').split(',').map(voice => voice.trim()).filter(Boolean);
+    return [...new Set(ids)];
+}
+
+/**
+ * The voice ids offered for a model: its catalogue voices, then the custom voices,
+ * deduplicated. When the model reports no voices (or isn't in the catalogue), the
+ * best-effort DEFAULT_VOICE_ID entry is appended.
+ * @param {string[] | null | undefined} catalogueVoices The model's catalogue voices, or null
+ * @param {string} customVoices Raw comma-separated custom voices text
+ * @returns {string[]}
+ */
+export function buildVoiceIds(catalogueVoices, customVoices) {
+    const catalogue = Array.isArray(catalogueVoices) ? catalogueVoices : [];
+    const ids = new Set([...catalogue, ...parseCustomVoices(customVoices)]);
+    if (catalogue.length === 0) {
+        ids.add(DEFAULT_VOICE_ID);
+    }
+    return [...ids];
+}
+
+/**
+ * The `voice` to send for a chosen voice id: undefined (so `voice` is omitted) for the
+ * best-effort DEFAULT_VOICE_ID entry, unless the model's catalogue has a voice by that name.
+ * @param {string} voiceId Chosen voice id
+ * @param {string[] | null | undefined} catalogueVoices The model's catalogue voices, or null
+ * @returns {string | undefined}
+ */
+export function voiceForRequest(voiceId, catalogueVoices) {
+    const catalogueHasDefault = Array.isArray(catalogueVoices) && catalogueVoices.includes(DEFAULT_VOICE_ID);
+    if (voiceId === DEFAULT_VOICE_ID && !catalogueHasDefault) {
+        return undefined;
+    }
+    return voiceId;
+}
+
+/**
+ * Clear saved custom voices that still hold the pre-ticket-03 default.
+ * @param {unknown} customVoices Saved custom voices
+ * @returns {string} The custom voices to keep
+ */
+export function migrateCustomVoices(customVoices) {
+    const text = String(customVoices ?? '');
+    return text === LEGACY_DEFAULT_CUSTOM_VOICES ? '' : text;
+}
