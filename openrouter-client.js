@@ -52,9 +52,11 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
      * @param {string} request.model Speech model id, e.g. 'hexgrad/kokoro-82m'
      * @param {string} request.input Text to speak
      * @param {string} [request.voice] Voice id; omitted from the request when empty
-     * @returns {Promise<Response>} The audio response (2xx only)
+     * @param {string} [request.format] Output format sent as `response_format` (always sent; OpenRouter defaults to pcm)
+     * @param {number} [request.pcmSampleRate] Sample rate for PCM responses whose Content-Type states none
+     * @returns {Promise<Response>} The audio response (2xx only); PCM comes back wrapped as WAV
      */
-    async function synthesize({ apiKey, model, input, voice }) {
+    async function synthesize({ apiKey, model, input, voice, format = 'mp3', pcmSampleRate = DEFAULT_PCM_SAMPLE_RATE }) {
         if (!apiKey) {
             throw new OpenRouterError('No OpenRouter API key configured.', { code: 'missing_key' });
         }
@@ -65,7 +67,7 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
         const body = {
             model,
             input: input ?? '',
-            response_format: 'mp3',
+            response_format: format || 'mp3',
         };
         if (voice) {
             body.voice = voice;
@@ -85,7 +87,7 @@ export function createOpenRouterClient({ fetch: fetchImpl, baseUrl = OPENROUTER_
             throw new OpenRouterError(await readErrorMessage(response), { status: response.status });
         }
 
-        return response;
+        return await toPlayableResponse(response, { pcmSampleRate });
     }
 
     return { synthesize };
@@ -116,4 +118,195 @@ async function readErrorMessage(response) {
     }
 
     return text.trim() || response.statusText || `HTTP ${response.status}`;
+}
+
+//################################//
+//  Output formats and PCM -> WAV  //
+//################################//
+
+/** Output formats offered to the user, in display order. */
+export const OUTPUT_FORMATS = ['mp3', 'wav', 'pcm', 'opus', 'aac', 'flac'];
+
+/** Sample rate assumed for PCM when the response doesn't state one. */
+export const DEFAULT_PCM_SAMPLE_RATE = 24000;
+
+/** Canonical MIME type for each sniffed container format. */
+const FORMAT_MIME = {
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    flac: 'audio/flac',
+    aac: 'audio/aac',
+    pcm: 'audio/pcm',
+};
+
+/** Content-Type MIME types (lowercase) mapped to the sniffed format they denote. */
+const MIME_FORMAT = {
+    'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3',
+    'audio/mpeg3': 'mp3',
+    'audio/wav': 'wav',
+    'audio/wave': 'wav',
+    'audio/x-wav': 'wav',
+    'audio/vnd.wave': 'wav',
+    'audio/ogg': 'ogg',
+    'audio/opus': 'ogg',
+    'application/ogg': 'ogg',
+    'audio/flac': 'flac',
+    'audio/x-flac': 'flac',
+    'audio/aac': 'aac',
+    'audio/x-aac': 'aac',
+    'audio/aacp': 'aac',
+    'audio/pcm': 'pcm',
+    'audio/l16': 'pcm',
+};
+
+/**
+ * Identify an audio container from its leading magic bytes.
+ * Anything unrecognised is treated as headerless PCM.
+ * @param {Uint8Array|ArrayBuffer} bytes Audio bytes (only the first dozen are inspected)
+ * @returns {'mp3'|'wav'|'ogg'|'flac'|'aac'|'pcm'}
+ */
+export function sniffAudioFormat(bytes) {
+    const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
+    const ascii = (offset, text) => b.length >= offset + text.length
+        && [...text].every((char, i) => b[offset + i] === char.charCodeAt(0));
+
+    if (ascii(0, 'RIFF') && ascii(8, 'WAVE')) {
+        return 'wav';
+    }
+    if (ascii(0, 'OggS')) {
+        return 'ogg';
+    }
+    if (ascii(0, 'fLaC')) {
+        return 'flac';
+    }
+    if (ascii(0, 'ID3')) {
+        return 'mp3';
+    }
+    if (b.length >= 2 && b[0] === 0xFF) {
+        const layer = (b[1] >> 1) & 0b11;
+        // ADTS: 12-bit sync (0xFFF) with layer 0.
+        if ((b[1] & 0xF0) === 0xF0 && layer === 0) {
+            return 'aac';
+        }
+        // MPEG audio frame: 11-bit sync with a non-reserved layer.
+        if ((b[1] & 0xE0) === 0xE0 && layer !== 0) {
+            return 'mp3';
+        }
+    }
+    return 'pcm';
+}
+
+/**
+ * Parse an audio Content-Type header such as `audio/pcm; rate=24000; channels=1`.
+ * @param {string|null|undefined} header
+ * @returns {{ mime: string, rate?: number, channels?: number }} Lowercase MIME type plus any valid rate/channels
+ */
+export function parseAudioContentType(header) {
+    const [mimePart, ...params] = String(header ?? '').split(';');
+    const result = { mime: mimePart.trim().toLowerCase() };
+    for (const param of params) {
+        const [rawKey, ...rawValue] = param.split('=');
+        const key = rawKey.trim().toLowerCase();
+        const value = Number(rawValue.join('=').trim().replace(/^"|"$/g, ''));
+        if (!Number.isInteger(value) || value <= 0) {
+            continue;
+        }
+        if (key === 'rate') {
+            result.rate = value;
+        } else if (key === 'channels') {
+            result.channels = value;
+        }
+    }
+    return result;
+}
+
+/**
+ * Wrap headerless little-endian PCM in a 44-byte RIFF/WAVE header.
+ * A trailing partial sample frame is dropped.
+ * @param {Uint8Array|ArrayBuffer} bytes Raw PCM samples
+ * @param {object} options
+ * @param {number} options.sampleRate Samples per second
+ * @param {number} [options.channels] Channel count
+ * @param {number} [options.bitsPerSample] Bits per sample
+ * @returns {Uint8Array} WAV file bytes
+ */
+export function pcmToWav(bytes, { sampleRate, channels = 1, bitsPerSample = 16 }) {
+    const pcm = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const blockAlign = channels * (bitsPerSample / 8);
+    const dataSize = pcm.length - (pcm.length % blockAlign);
+
+    const wav = new Uint8Array(44 + dataSize);
+    const view = new DataView(wav.buffer);
+    const writeAscii = (offset, text) => [...text].forEach((char, i) => view.setUint8(offset + i, char.charCodeAt(0)));
+
+    writeAscii(0, 'RIFF');
+    view.setUint32(4, 36 + dataSize, true);
+    writeAscii(8, 'WAVE');
+    writeAscii(12, 'fmt ');
+    view.setUint32(16, 16, true); // fmt chunk size
+    view.setUint16(20, 1, true); // audio format: integer PCM
+    view.setUint16(22, channels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * blockAlign, true); // byte rate
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    writeAscii(36, 'data');
+    view.setUint32(40, dataSize, true);
+    wav.set(pcm.subarray(0, dataSize), 44);
+    return wav;
+}
+
+/**
+ * Make a successful speech response playable by an `<audio>` element:
+ * PCM is wrapped as WAV, and a Content-Type that disagrees with the sniffed
+ * container is corrected. Otherwise the upstream response is returned as is.
+ * @param {Response} response Successful upstream response
+ * @param {object} options
+ * @param {number} [options.pcmSampleRate] Fallback PCM sample rate
+ * @returns {Promise<Response>}
+ */
+async function toPlayableResponse(response, { pcmSampleRate }) {
+    const bytes = new Uint8Array(await response.clone().arrayBuffer());
+    if (bytes.length === 0) {
+        return response;
+    }
+
+    const contentType = parseAudioContentType(response.headers.get('Content-Type'));
+    const declared = MIME_FORMAT[contentType.mime];
+    const sniffed = sniffAudioFormat(bytes);
+
+    // The sniffer's 'pcm' only means "no known header", so trust it only when
+    // the Content-Type agrees or doesn't name a known container.
+    if (sniffed === 'pcm' && (declared === 'pcm' || !declared)) {
+        const fallbackRate = Number(pcmSampleRate);
+        const sampleRate = contentType.rate
+            ?? (Number.isInteger(fallbackRate) && fallbackRate > 0 ? fallbackRate : DEFAULT_PCM_SAMPLE_RATE);
+        const wav = pcmToWav(bytes, { sampleRate, channels: contentType.channels ?? 1 });
+        return rebuildResponse(response, wav, 'audio/wav');
+    }
+
+    if (sniffed !== 'pcm' && declared !== sniffed) {
+        console.warn(`OpenRouter TTS: Content-Type "${contentType.mime}" disagrees with the ${sniffed} audio bytes; using ${FORMAT_MIME[sniffed]}.`);
+        return rebuildResponse(response, bytes, FORMAT_MIME[sniffed]);
+    }
+
+    return response;
+}
+
+/**
+ * Build a new Response with the given body and Content-Type, keeping the
+ * upstream status and other headers.
+ * @param {Response} response
+ * @param {Uint8Array} body
+ * @param {string} mime
+ * @returns {Response}
+ */
+function rebuildResponse(response, body, mime) {
+    const headers = new Headers(response.headers);
+    headers.set('Content-Type', mime);
+    headers.delete('Content-Length');
+    headers.delete('Content-Encoding');
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
