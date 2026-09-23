@@ -5,9 +5,9 @@
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "Ocyris",
-    "version": "0.1.0",
-    "homePage": "",
+    "author": "0cyris",
+    "version": "1.0.0",
+    "homePage": "https://github.com/0cyris/SillyTavern-Openrouter-TTS",
     "auto_update": true,
     "hooks": {
         "activate": "init"
