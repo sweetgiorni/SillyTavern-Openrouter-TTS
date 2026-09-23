@@ -4,7 +4,7 @@
 
 **Blocked by:** 01.
 
-**Status:** in-progress (manual SillyTavern check pending)
+**Status:** done (verified by the user in their SillyTavern dev install, 2026-09-23)
 
 - [x] The format dropdown and the PCM sample-rate setting persist. `response_format` is always sent, because OpenRouter defaults to `pcm`.
 - [x] Formats the browser can't play (per `canPlayType`) get a "(browser can't play)" label.

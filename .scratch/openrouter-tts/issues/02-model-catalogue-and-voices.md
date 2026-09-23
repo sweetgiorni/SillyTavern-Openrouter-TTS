@@ -4,7 +4,7 @@
 
 **Blocked by:** 01.
 
-**Status:** in-progress (manual SillyTavern check pending)
+**Status:** done (verified by the user in their SillyTavern dev install, 2026-09-23)
 
 - [x] The client's `listSpeechModels` calls `GET /models?output_modalities=speech` without auth and returns `{ id, name, pricePerChar, isFree, voices | null }` sorted by id. `isFree` means a price of zero or an id ending in `:free`. Missing fields are tolerated.
 - [x] The dropdown lists the models and the chosen model persists across reloads.

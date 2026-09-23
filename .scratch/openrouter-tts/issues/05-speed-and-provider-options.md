@@ -4,7 +4,7 @@
 
 **Blocked by:** 01.
 
-**Status:** in-progress (manual SillyTavern check pending)
+**Status:** done (verified by the user in their SillyTavern dev install, 2026-09-23)
 
 - [x] The speed setting persists and is clamped to 0.25–4. `speed` is sent only when it isn't 1.
 - [x] The provider options field is parsed on change. Invalid JSON or a non-object value marks the field invalid inline and is left out of requests.
