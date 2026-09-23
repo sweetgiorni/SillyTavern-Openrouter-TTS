@@ -103,6 +103,7 @@ describe('synthesize', () => {
     it('falls back to the response text for non-JSON errors', async () => {
         const client = createOpenRouterClient({
             fetch: async () => new Response('upstream exploded', { status: 502, statusText: 'Bad Gateway' }),
+            sleep: async () => {},
         });
 
         await assert.rejects(client.synthesize(baseRequest), error => {
@@ -115,6 +116,7 @@ describe('synthesize', () => {
     it('falls back to the status line when the error body is empty', async () => {
         const client = createOpenRouterClient({
             fetch: async () => new Response('', { status: 503, statusText: 'Service Unavailable' }),
+            sleep: async () => {},
         });
 
         await assert.rejects(client.synthesize(baseRequest), error => {
