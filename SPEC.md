@@ -81,6 +81,12 @@ A standalone third-party SillyTavern extension, installable from its Git URL, th
 - **Model change** clears cached voices and repopulates them. Voice-map entries that point at voices the new model lacks are left as they are. The TTS extension already reports missing voices at speak time.
 - **Model catalogue** is cached in memory per session and re-fetched on refresh. A failed catalogue fetch leaves the saved model selectable as free text, so a catalogue outage doesn't block synthesis.
 - **Key storage:** the key sits in the extension's provider settings, in plain text in `settings.json`, and is sent from the browser straight to OpenRouter. I checked the alternatives in SillyTavern: secrets can't be read back by the browser unless `allowKeysExposure` is on, and the only generic server proxy (`/api/openai/custom/generate-voice`) uses a single secret slot shared with the built-in OpenAI-compatible provider and fixes the request body, so provider options can't be sent through it.
+- **No SillyTavern key-manager modal (decided 2026-09-23).** The "OpenAI Compatible" provider's key button opens SillyTavern's key manager, which only accepts built-in secret names and keeps keys on the server. The browser can read a key back only when `allowKeysExposure` is on (it is off by default). Three ways to use the modal were considered and rejected:
+  - A companion server plugin: a second install for users.
+  - SillyTavern's `/api/openai/custom/generate-voice` proxy: drops provider options, turns every error into a 500, breaks PCM, always sends speed, and shares its secret slot with the OpenAI Compatible provider.
+  - Reading the key back with `allowKeysExposure`: exposes every stored key.
+
+  The key stays in the provider settings field.
 - **Output format: a plain dropdown.**
   - *Source of truth.* OpenRouter publishes no per-model format metadata. The model catalogue and the `/models/{id}/endpoints` API have no format field, and the OpenAPI enum is only `mp3 | pcm`, with unknown values allowed. So the dropdown always lists the same six options, `mp3`, `wav`, `pcm`, `opus`, `aac` and `flac`, in that order, with `mp3` as the default. Nothing is detected or cached per model.
   - *Choosing a format.* The chosen format is a single global setting and doesn't change when the model changes.
