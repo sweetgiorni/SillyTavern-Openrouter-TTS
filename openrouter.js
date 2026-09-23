@@ -1,5 +1,5 @@
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
-import { clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, formatPricePer1kChars, MAX_SPEED, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions } from './openrouter-client.js';
+import { buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -26,7 +26,7 @@ class OpenRouterTtsProvider {
     defaultSettings = {
         apiKey: '',
         model: 'hexgrad/kokoro-82m',
-        customVoices: 'af_heart, af_bella, am_adam, bf_emma, bm_george',
+        customVoices: '',
         responseFormat: 'mp3',
         pcmSampleRate: DEFAULT_PCM_SAMPLE_RATE,
         voiceMap: {},
@@ -45,12 +45,18 @@ class OpenRouterTtsProvider {
             <input id="openrouter_tts_model_text" type="text" class="text_pole" maxlength="200" placeholder="${this.defaultSettings.model}" style="display: none;"/>
             <small id="openrouter_tts_model_note" style="display: none;"></small>
             <small id="openrouter_tts_model_summary"></small>
-            <label for="openrouter_tts_voices">Voices (comma separated)</label>
-            <input id="openrouter_tts_voices" type="text" class="text_pole" placeholder="${this.defaultSettings.customVoices}"/>
+            <details id="openrouter_tts_model_voices" class="openrouter_tts_model_voices" style="display: none;">
+                <summary></summary>
+                <small class="openrouter_tts_model_voices_list"></small>
+            </details>
+            <small id="openrouter_tts_no_voices_hint" class="openrouter_tts_hint" style="display: none;"></small>
+            <label for="openrouter_tts_voices">Custom voices</label>
+            <input id="openrouter_tts_voices" type="text" class="text_pole" placeholder="e.g. my_voice_1, my_voice_2"/>
             <small>
+                Comma-separated voice ids, added to the selected model's voices above. Use them for voices OpenRouter's catalogue omits.
                 Speech models and their voices are listed on
                 <a href="https://openrouter.ai/models?output_modalities=speech" target="_blank" rel="noopener noreferrer">OpenRouter</a>.
-                Click the refresh button below after changing voices.
+                Click the refresh button below after changing custom voices.
             </small>
             <label for="openrouter_tts_format">Output format</label>
             <select id="openrouter_tts_format" class="text_pole">${this.formatOptionsHtml()}</select>
@@ -81,6 +87,7 @@ class OpenRouterTtsProvider {
         if (!this.settings.voiceMap || typeof this.settings.voiceMap !== 'object') {
             this.settings.voiceMap = {};
         }
+        this.settings.customVoices = migrateCustomVoices(this.settings.customVoices);
 
         $('#openrouter_tts_api_key').val(this.settings.apiKey);
         $('#openrouter_tts_model_text').val(this.settings.model);
@@ -130,14 +137,9 @@ class OpenRouterTtsProvider {
     //#################//
 
     async fetchTtsVoiceObjects() {
-        const customIds = String(this.settings?.customVoices ?? '')
-            .split(',')
-            .map(voice => voice.trim())
-            .filter(Boolean);
-        // Catalogue voices for the selected model first, then custom voices (ticket 03 refines the merge).
-        const catalogueIds = this.getSelectedModel()?.voices ?? [];
-        const ids = [...catalogueIds, ...customIds];
-        return [...new Set(ids)].map(id => ({ name: id, voice_id: id, preview_url: false, lang: 'en-US' }));
+        // Catalogue voices for the selected model first, then custom voices; 'default' when the model reports none.
+        const ids = buildVoiceIds(this.getSelectedModel()?.voices, this.settings?.customVoices);
+        return ids.map(id => ({ name: id, voice_id: id, preview_url: false, lang: guessLanguage(id) }));
     }
 
     async getVoice(voiceName) {
@@ -162,7 +164,7 @@ class OpenRouterTtsProvider {
                 apiKey: this.settings.apiKey,
                 model: this.settings.model,
                 input: text,
-                voice: voiceId,
+                voice: this.getRequestVoice(voiceId),
                 speed: this.settings.speed,
                 providerOptions: this.getProviderOptions(),
                 format: this.settings.responseFormat,
@@ -397,6 +399,7 @@ class OpenRouterTtsProvider {
         const note = $('#openrouter_tts_model_note');
         const summary = $('#openrouter_tts_model_summary');
         const model = this.settings?.model ?? '';
+        this.renderModelVoices();
 
         if (!this.models) {
             select.hide().empty();
@@ -439,5 +442,48 @@ class OpenRouterTtsProvider {
         const count = model.voices?.length ?? 0;
         const voices = count === 0 ? 'no voices reported' : `${count} voice${count === 1 ? '' : 's'}`;
         return `${voices} · ${formatPricePer1kChars(model)}`;
+    }
+
+    //##################//
+    //  Model voices    //
+    //##################//
+
+    /**
+     * Show the selected model's catalogue voices read-only, or, for a model that
+     * reports none, a hint to add custom voices and what the 'default' entry does.
+     */
+    renderModelVoices() {
+        const details = $('#openrouter_tts_model_voices');
+        const hint = $('#openrouter_tts_no_voices_hint');
+        const model = this.getSelectedModel();
+        const voices = model?.voices ?? [];
+
+        if (voices.length > 0) {
+            details.show();
+            details.children('summary').text(`Model voices (${voices.length})`);
+            details.children('.openrouter_tts_model_voices_list').text(voices.join(', '));
+        } else {
+            details.hide().prop('open', false);
+            details.children('summary').text('');
+            details.children('.openrouter_tts_model_voices_list').text('');
+        }
+
+        if (voices.length === 0) {
+            const reason = model
+                ? 'This model reports no voices.'
+                : 'No voice list is available for this model.';
+            hint.show().text(`${reason} Add its voice ids under "Custom voices". The "${DEFAULT_VOICE_ID}" voice sends no voice at all; it only works if the provider has its own default, so it may fail.`);
+        } else {
+            hint.hide().text('');
+        }
+    }
+
+    /**
+     * The voice to send for a voice id: undefined for the best-effort 'default' entry.
+     * @param {string} voiceId Voice id from the voice map
+     * @returns {string | undefined}
+     */
+    getRequestVoice(voiceId) {
+        return voiceForRequest(voiceId, this.getSelectedModel()?.voices);
     }
 }
