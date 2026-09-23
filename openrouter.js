@@ -1,9 +1,10 @@
-import { getPreviewString, saveTtsProviderSettings } from '../../tts/index.js';
-import { clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, MAX_SPEED, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions } from './openrouter-client.js';
+import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
+import { clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, formatPricePer1kChars, MAX_SPEED, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
 const LOG_PREFIX = 'OpenRouter TTS:';
+const CATALOGUE_TIMEOUT_MS = 15000;
 
 /**
  * TTS provider for OpenRouter's speech models (POST /api/v1/audio/speech).
@@ -15,6 +16,12 @@ class OpenRouterTtsProvider {
     separator = ' . ';
     audioElement = document.createElement('audio');
     client = createOpenRouterClient();
+    /** @type {import('./openrouter-client.js').SpeechModel[] | null} Speech model catalogue, cached per session; null until loaded or after a failure */
+    models = null;
+    /** @type {string} Why the last catalogue fetch failed, if it did */
+    modelsError = '';
+    /** @type {Promise<void> | null} In-flight catalogue fetch, shared by concurrent callers */
+    modelsLoading = null;
 
     defaultSettings = {
         apiKey: '',
@@ -34,20 +41,23 @@ class OpenRouterTtsProvider {
             <input id="openrouter_tts_api_key" type="password" class="text_pole" autocomplete="off" placeholder="sk-or-..."/>
             <small>Stored in plain text in your SillyTavern settings and sent from your browser directly to OpenRouter.</small>
             <label for="openrouter_tts_model">Model</label>
-            <input id="openrouter_tts_model" type="text" class="text_pole" maxlength="200" placeholder="${this.defaultSettings.model}"/>
+            <select id="openrouter_tts_model" class="text_pole"></select>
+            <input id="openrouter_tts_model_text" type="text" class="text_pole" maxlength="200" placeholder="${this.defaultSettings.model}" style="display: none;"/>
+            <small id="openrouter_tts_model_note" style="display: none;"></small>
+            <small id="openrouter_tts_model_summary"></small>
             <label for="openrouter_tts_voices">Voices (comma separated)</label>
             <input id="openrouter_tts_voices" type="text" class="text_pole" placeholder="${this.defaultSettings.customVoices}"/>
+            <small>
+                Speech models and their voices are listed on
+                <a href="https://openrouter.ai/models?output_modalities=speech" target="_blank" rel="noopener noreferrer">OpenRouter</a>.
+                Click the refresh button below after changing voices.
+            </small>
             <label for="openrouter_tts_format">Output format</label>
             <select id="openrouter_tts_format" class="text_pole">${this.formatOptionsHtml()}</select>
             <small>Format support varies by model. If a model rejects a format, try mp3.</small>
             <label for="openrouter_tts_pcm_sample_rate">PCM sample rate (Hz)</label>
             <input id="openrouter_tts_pcm_sample_rate" type="number" class="text_pole" min="8000" max="192000" step="1" placeholder="${DEFAULT_PCM_SAMPLE_RATE}"/>
             <small>Used for pcm output when OpenRouter doesn't state the rate.</small>
-            <small>
-                Speech models and their voices are listed on
-                <a href="https://openrouter.ai/models?output_modalities=speech" target="_blank" rel="noopener noreferrer">OpenRouter</a>.
-                Click the refresh button below after changing voices.
-            </small>
             <label for="openrouter_tts_speed">Speed</label>
             <input id="openrouter_tts_speed" type="number" class="text_pole" min="${MIN_SPEED}" max="${MAX_SPEED}" step="0.05"/>
             <small>${MIN_SPEED}–${MAX_SPEED}, default ${DEFAULT_SPEED}. Some providers ignore speed or accept a narrower range (e.g. MAI-Voice-2 only accepts 0.5–2.0).</small>
@@ -73,7 +83,8 @@ class OpenRouterTtsProvider {
         }
 
         $('#openrouter_tts_api_key').val(this.settings.apiKey);
-        $('#openrouter_tts_model').val(this.settings.model);
+        $('#openrouter_tts_model_text').val(this.settings.model);
+        $('#openrouter_tts_model_text').on('change', () => this.onSettingsChange());
         $('#openrouter_tts_voices').val(this.settings.customVoices);
         $('#openrouter_tts_api_key, #openrouter_tts_model, #openrouter_tts_voices').on('input', () => this.onSettingsChange());
         this.loadSpeedAndProviderOptions();
@@ -83,20 +94,30 @@ class OpenRouterTtsProvider {
         console.debug(`${LOG_PREFIX} settings loaded`);
     }
 
-    onSettingsChange() {
+    async onSettingsChange() {
+        const previousModel = this.settings.model;
         this.settings.apiKey = String($('#openrouter_tts_api_key').val() ?? '').trim();
-        this.settings.model = String($('#openrouter_tts_model').val() ?? '').trim() || this.defaultSettings.model;
+        this.settings.model = this.readModelInput() || this.defaultSettings.model;
         this.settings.customVoices = String($('#openrouter_tts_voices').val() ?? '');
         this.voices = [];
         saveTtsProviderSettings();
+        if (previousModel !== this.settings.model) {
+            this.renderModelControls();
+            this.voices = await this.fetchTtsVoiceObjects();
+            await initVoiceMap();
+        }
     }
 
     async checkReady() {
+        await this.loadModels();
+        this.renderModelControls();
         this.voices = await this.fetchTtsVoiceObjects();
     }
 
     async onRefreshClick() {
-        await this.checkReady();
+        await this.loadModels({ force: true });
+        this.renderModelControls();
+        this.voices = await this.fetchTtsVoiceObjects();
     }
 
     dispose() {
@@ -109,10 +130,13 @@ class OpenRouterTtsProvider {
     //#################//
 
     async fetchTtsVoiceObjects() {
-        const ids = String(this.settings?.customVoices ?? '')
+        const customIds = String(this.settings?.customVoices ?? '')
             .split(',')
             .map(voice => voice.trim())
             .filter(Boolean);
+        // Catalogue voices for the selected model first, then custom voices (ticket 03 refines the merge).
+        const catalogueIds = this.getSelectedModel()?.voices ?? [];
+        const ids = [...catalogueIds, ...customIds];
         return [...new Set(ids)].map(id => ({ name: id, voice_id: id, preview_url: false, lang: 'en-US' }));
     }
 
@@ -307,5 +331,113 @@ class OpenRouterTtsProvider {
     getProviderOptions() {
         const result = parseProviderOptions(this.settings?.providerOptions);
         return result.ok ? result.value : undefined;
+    }
+
+    //###################//
+    //  Model catalogue  //
+    //###################//
+
+    /**
+     * Load the speech model catalogue, using the in-memory cache unless forced.
+     * A failure is logged and remembered, never thrown, so synthesis is not blocked.
+     * @param {object} [options]
+     * @param {boolean} [options.force] Re-fetch even when a catalogue is cached
+     * @returns {Promise<void>}
+     */
+    async loadModels({ force = false } = {}) {
+        if (this.models && !force) {
+            return;
+        }
+        if (this.modelsLoading && !force) {
+            return this.modelsLoading;
+        }
+        const loading = (async () => {
+            try {
+                this.models = await this.client.listSpeechModels({ signal: AbortSignal.timeout(CATALOGUE_TIMEOUT_MS) });
+                this.modelsError = '';
+            } catch (error) {
+                console.warn(`${LOG_PREFIX} model catalogue unavailable`, error);
+                this.models = null;
+                this.modelsError = String(error?.message ?? error);
+            }
+        })();
+        this.modelsLoading = loading;
+        try {
+            await loading;
+        } finally {
+            if (this.modelsLoading === loading) {
+                this.modelsLoading = null;
+            }
+        }
+    }
+
+    /**
+     * The catalogue entry for the selected model, if the catalogue has it.
+     * @returns {import('./openrouter-client.js').SpeechModel | undefined}
+     */
+    getSelectedModel() {
+        return this.models?.find(model => model.id === this.settings?.model);
+    }
+
+    /**
+     * Read the model id from whichever model control is showing.
+     * @returns {string}
+     */
+    readModelInput() {
+        const source = this.models ? '#openrouter_tts_model' : '#openrouter_tts_model_text';
+        return String($(source).val() ?? '').trim();
+    }
+
+    /**
+     * Render the model dropdown (or the free-text fallback), the note and the summary line.
+     */
+    renderModelControls() {
+        const select = $('#openrouter_tts_model');
+        const text = $('#openrouter_tts_model_text');
+        const note = $('#openrouter_tts_model_note');
+        const summary = $('#openrouter_tts_model_summary');
+        const model = this.settings?.model ?? '';
+
+        if (!this.models) {
+            select.hide().empty();
+            text.show().val(model);
+            const reason = this.modelsError ? ` (${this.modelsError})` : '';
+            note.show().text(`Couldn't load OpenRouter's model catalogue${reason}. Type a model id; click refresh to retry.`);
+            summary.text('');
+            return;
+        }
+
+        text.hide();
+        select.show().empty();
+        const inCatalogue = this.models.some(entry => entry.id === model);
+        if (model && !inCatalogue) {
+            select.append(new Option(`${model} (not in catalogue)`, model));
+        }
+        for (const entry of this.models) {
+            const name = entry.isFree && !/\bfree\b/i.test(entry.name) ? `${entry.name} (free)` : entry.name;
+            select.append(new Option(`${name} — ${formatPricePer1kChars(entry)}`, entry.id));
+        }
+        select.val(model);
+
+        if (model && !inCatalogue) {
+            note.show().text(`"${model}" is not in OpenRouter's speech model catalogue. It stays selected, but requests may fail.`);
+        } else {
+            note.hide().text('');
+        }
+        summary.text(this.describeModel(this.getSelectedModel()));
+    }
+
+    /**
+     * One-line summary for a catalogue model: voice count · price per 1K characters.
+     * @param {import('./openrouter-client.js').SpeechModel | undefined} model
+     * @returns {string}
+     */
+    describeModel(model) {
+        if (!model) {
+            return '';
+        }
+        const count = model.voices?.length ?? 0;
+        const voices = count === 0 ? 'no voices reported' : `${count} voice${count === 1 ? '' : 's'}`;
+        return `${voices} · ${formatPricePer1kChars(model)}`;
     }
 }
