@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (the wrong-format check needs the byte sniffing).
 
-**Status:** in-progress (manual SillyTavern check pending)
+**Status:** done (verified by the user in their SillyTavern dev install, 2026-09-23)
 
 - [x] Requests time out after a set limit and throw an `OpenRouterError` flagged as a timeout.
 - [x] 429, 502, 503, 524 and 529 are retried up to 2 times with exponential backoff and jitter, honouring `Retry-After`. 400, 401, 402 and 403 are never retried.

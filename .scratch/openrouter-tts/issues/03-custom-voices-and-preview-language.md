@@ -4,7 +4,7 @@
 
 **Blocked by:** 02.
 
-**Status:** in-progress (manual SillyTavern check pending)
+**Status:** done (verified by the user in their SillyTavern dev install, 2026-09-23)
 
 - [x] Custom voices are merged with the model's voices and deduplicated, and the merged list persists.
 - [x] For a model with no voices, the settings show a hint to add custom voices. The voice list holds the custom voices plus the `default` entry, and `default` omits `voice` from the request.
