@@ -1,5 +1,5 @@
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
-import { buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
+import { DEFAULT_MAX_CHUNK_CHARS, mapOrdered, splitIntoChunks, buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -32,6 +32,8 @@ class OpenRouterTtsProvider {
         voiceMap: {},
         speed: DEFAULT_SPEED,
         providerOptions: '',
+        streamChunks: true,
+        chunkChars: DEFAULT_MAX_CHUNK_CHARS,
     };
 
     get settingsHtml() {
@@ -64,6 +66,13 @@ class OpenRouterTtsProvider {
             <label for="openrouter_tts_pcm_sample_rate">PCM sample rate (Hz)</label>
             <input id="openrouter_tts_pcm_sample_rate" type="number" class="text_pole" min="8000" max="192000" step="1" placeholder="${DEFAULT_PCM_SAMPLE_RATE}"/>
             <small>Used for pcm output when OpenRouter doesn't state the rate.</small>
+            <label class="checkbox_label" for="openrouter_tts_stream_chunks">
+                <input id="openrouter_tts_stream_chunks" type="checkbox"/>
+                <span>Stream by sentence</span>
+            </label>
+            <small>Splits long text into sentences and starts playing the first one while the rest are generated. Same total cost; voice tone may vary slightly between chunks.</small>
+            <label for="openrouter_tts_chunk_chars">Max chunk size (characters)</label>
+            <input id="openrouter_tts_chunk_chars" type="number" class="text_pole" min="80" max="2000" step="10" placeholder="${DEFAULT_MAX_CHUNK_CHARS}"/>
             <label for="openrouter_tts_speed">Speed</label>
             <input id="openrouter_tts_speed" type="number" class="text_pole" min="${MIN_SPEED}" max="${MAX_SPEED}" step="0.05"/>
             <small>${MIN_SPEED}–${MAX_SPEED}, default ${DEFAULT_SPEED}. Some providers ignore speed or accept a narrower range (e.g. MAI-Voice-2 only accepts 0.5–2.0).</small>
@@ -96,6 +105,18 @@ class OpenRouterTtsProvider {
         $('#openrouter_tts_api_key, #openrouter_tts_model, #openrouter_tts_voices').on('input', () => this.onSettingsChange());
         this.loadSpeedAndProviderOptions();
         this.loadFormatSettings();
+        this.settings.streamChunks = this.settings.streamChunks !== false;
+        const chunkChars = Number(this.settings.chunkChars);
+        this.settings.chunkChars = Number.isFinite(chunkChars) && chunkChars >= 80 ? Math.min(2000, chunkChars) : DEFAULT_MAX_CHUNK_CHARS;
+        $('#openrouter_tts_stream_chunks').prop('checked', this.settings.streamChunks);
+        $('#openrouter_tts_chunk_chars').val(this.settings.chunkChars);
+        $('#openrouter_tts_stream_chunks, #openrouter_tts_chunk_chars').on('change', () => {
+            this.settings.streamChunks = $('#openrouter_tts_stream_chunks').prop('checked');
+            const value = Number($('#openrouter_tts_chunk_chars').val());
+            this.settings.chunkChars = Number.isFinite(value) && value >= 80 ? Math.min(2000, value) : DEFAULT_MAX_CHUNK_CHARS;
+            $('#openrouter_tts_chunk_chars').val(this.settings.chunkChars);
+            saveTtsProviderSettings();
+        });
 
         await this.checkReady();
         console.debug(`${LOG_PREFIX} settings loaded`);
@@ -159,6 +180,24 @@ class OpenRouterTtsProvider {
      * @returns {Promise<Response>} MP3 audio response
      */
     async generateTts(text, voiceId) {
+        const chunks = this.settings.streamChunks
+            ? splitIntoChunks(text, { maxChars: this.settings.chunkChars })
+            : [text];
+        if (chunks.length <= 1) {
+            return await this.synthesizeChunk(text, voiceId);
+        }
+        // Async generator: SillyTavern queues each chunk for playback as it arrives, so the
+        // first sentence plays while later ones are still being generated (up to 2 in flight).
+        const chunkStream = mapOrdered(chunks, chunk => this.synthesizeChunk(chunk, voiceId), 2);
+        return chunkStream;
+    }
+
+    /**
+     * @param {string} text Text to speak
+     * @param {string} voiceId OpenRouter voice id
+     * @returns {Promise<Response>} Audio response
+     */
+    async synthesizeChunk(text, voiceId) {
         try {
             return await this.client.synthesize({
                 apiKey: this.settings.apiKey,
@@ -180,7 +219,7 @@ class OpenRouterTtsProvider {
         this.audioElement.pause();
         this.audioElement.currentTime = 0;
         const voice = await this.getVoice(voiceId);
-        const response = await this.generateTts(getPreviewString(voice.lang), voice.voice_id);
+        const response = await this.synthesizeChunk(getPreviewString(voice.lang), voice.voice_id);
         const url = URL.createObjectURL(await response.blob());
         try {
             this.audioElement.src = url;

@@ -475,6 +475,97 @@ function rebuildResponse(response, body, mime) {
     return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
 
+//#######################################//
+//  Sentence chunking (pseudo-streaming)  //
+//#######################################//
+
+/** Default size of the first chunk: small, so playback starts quickly. */
+export const DEFAULT_FIRST_CHUNK_CHARS = 60;
+
+/** Default upper size of every later chunk. */
+export const DEFAULT_MAX_CHUNK_CHARS = 300;
+
+/**
+ * Split text into sentence-aligned chunks. The first chunk is kept short so the
+ * first audio arrives fast; later chunks are packed up to `maxChars`.
+ * @param {string} text
+ * @param {object} [options]
+ * @param {number} [options.firstChars] Minimum size to reach before closing the first chunk
+ * @param {number} [options.maxChars] Maximum size of later chunks (a single longer sentence is split at word breaks)
+ * @returns {string[]}
+ */
+export function splitIntoChunks(text, { firstChars = DEFAULT_FIRST_CHUNK_CHARS, maxChars = DEFAULT_MAX_CHUNK_CHARS } = {}) {
+    const source = String(text ?? '').trim();
+    if (!source) {
+        return [];
+    }
+
+    const sentences = source
+        .split(/(?<=[.!?…。！？]["'”’)*]*)\s+|\n+/u)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    // Break any oversized sentence at word boundaries.
+    const pieces = [];
+    for (const sentence of sentences) {
+        let rest = sentence;
+        while (rest.length > maxChars) {
+            let cut = rest.lastIndexOf(' ', maxChars);
+            if (cut < maxChars / 2) {
+                cut = maxChars;
+            }
+            pieces.push(rest.slice(0, cut).trim());
+            rest = rest.slice(cut).trim();
+        }
+        if (rest) {
+            pieces.push(rest);
+        }
+    }
+
+    const chunks = [];
+    let current = '';
+    for (const piece of pieces) {
+        const limit = chunks.length === 0 ? firstChars : maxChars;
+        if (current && (current.length >= limit || (chunks.length > 0 && current.length + 1 + piece.length > maxChars))) {
+            chunks.push(current);
+            current = '';
+        }
+        current = current ? `${current} ${piece}` : piece;
+    }
+    if (current) {
+        chunks.push(current);
+    }
+    return chunks;
+}
+
+/**
+ * Run `task` over each item with up to `concurrency` requests in flight, yielding
+ * results in the original order as soon as each is ready.
+ * @template T, R
+ * @param {T[]} items
+ * @param {(item: T) => Promise<R>} task
+ * @param {number} concurrency
+ * @returns {AsyncGenerator<R>}
+ */
+export async function* mapOrdered(items, task, concurrency = 2) {
+    const pending = [];
+    let next = 0;
+    const fill = () => {
+        while (next < items.length && pending.length < concurrency) {
+            const promise = task(items[next++]);
+            promise.catch(() => { /* surfaced when awaited below */ });
+            pending.push(promise);
+        }
+    };
+    fill();
+    while (pending.length > 0) {
+        const result = await pending[0];
+        pending.shift();
+        fill();
+        yield result;
+    }
+}
+
 //#################################//
 //  Timeouts and retries           //
 //#################################//
