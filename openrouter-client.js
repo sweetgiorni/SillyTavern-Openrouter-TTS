@@ -500,10 +500,10 @@ export function splitIntoChunks(text, { firstChars = DEFAULT_FIRST_CHUNK_CHARS, 
         return [];
     }
 
-    const sentences = source
+    const sentences = keepCuesWithSentences(source
         .split(/(?<=[.!?…。！？]["'”’)*]*)\s+|\n+/u)
         .map(s => s.trim())
-        .filter(Boolean);
+        .filter(Boolean));
 
     // Break any oversized sentence at word boundaries.
     const pieces = [];
@@ -536,6 +536,39 @@ export function splitIntoChunks(text, { firstChars = DEFAULT_FIRST_CHUNK_CHARS, 
         chunks.push(current);
     }
     return chunks;
+}
+
+/** A piece made only of delivery cues such as `[softly]` or `(excited)`. */
+const CUE_ONLY = /^(?:\s*(?:\[[^\]]*\]|\([^)]*\)))+\s*$/;
+
+/**
+ * Rejoin sentence pieces so a delivery cue like `[softly] Hey.` is never separated
+ * from its sentence: pieces with an unclosed bracket and cue-only pieces are merged
+ * into the following piece (a trailing cue-only piece joins the previous one).
+ * @param {string[]} pieces
+ * @returns {string[]}
+ */
+function keepCuesWithSentences(pieces) {
+    const unbalanced = s => (s.split('[').length !== s.split(']').length) || (s.split('(').length !== s.split(')').length);
+    const merged = [];
+    let carry = '';
+    for (const piece of pieces) {
+        const text = carry ? `${carry} ${piece}` : piece;
+        if (CUE_ONLY.test(text) || unbalanced(text)) {
+            carry = text;
+        } else {
+            merged.push(text);
+            carry = '';
+        }
+    }
+    if (carry) {
+        if (merged.length > 0) {
+            merged[merged.length - 1] += ` ${carry}`;
+        } else {
+            merged.push(carry);
+        }
+    }
+    return merged;
 }
 
 /**
