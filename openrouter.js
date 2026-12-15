@@ -210,7 +210,10 @@ class OpenRouterTtsProvider {
         }
         const match = this.voices.find(voice => voice.name === voiceName || voice.voice_id === voiceName);
         if (!match) {
-            throw `TTS Voice name ${voiceName} not found in OpenRouter voices`;
+            // Not in the catalogue or custom list (e.g. a stale voice map entry): send it as-is
+            // and let OpenRouter accept or reject it, rather than failing before the request.
+            console.warn(`${LOG_PREFIX} voice "${voiceName}" is not in the known voices; sending it as a raw voice id.`);
+            return { name: voiceName, voice_id: voiceName, preview_url: false, lang: guessLanguage(voiceName) };
         }
         return match;
     }
