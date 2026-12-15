@@ -1,5 +1,5 @@
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
-import { DEFAULT_MAX_CHUNK_CHARS, mapOrdered, splitIntoChunks, buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
+import { DEFAULT_MAX_CHUNK_CHARS, groupTurns, mapOrdered, splitIntoChunks, splitNarration, buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -32,8 +32,10 @@ class OpenRouterTtsProvider {
         voiceMap: {},
         speed: DEFAULT_SPEED,
         providerOptions: '',
-        streamChunks: true,
+        streamBytes: true,
+        streamChunks: false,
         chunkChars: DEFAULT_MAX_CHUNK_CHARS,
+        narratorVoice: '',
     };
 
     get settingsHtml() {
@@ -66,11 +68,23 @@ class OpenRouterTtsProvider {
             <label for="openrouter_tts_pcm_sample_rate">PCM sample rate (Hz)</label>
             <input id="openrouter_tts_pcm_sample_rate" type="number" class="text_pole" min="8000" max="192000" step="1" placeholder="${DEFAULT_PCM_SAMPLE_RATE}"/>
             <small>Used for pcm output when OpenRouter doesn't state the rate.</small>
+            <label for="openrouter_tts_narrator_voice">Narrator voice</label>
+            <select id="openrouter_tts_narrator_voice" class="text_pole"></select>
+            <small>
+                Quoted speech uses the character's voice from the voice map; everything else uses this voice, sent as one multi-speaker request
+                (supported by Fish Audio models other than S1, and Gemini TTS). Leave on "None" to read everything in the character's voice.
+                Turn off SillyTavern's own "Multi-voice" and "Narrate quoted text only" options when using this.
+            </small>
+            <label class="checkbox_label" for="openrouter_tts_stream_bytes">
+                <input id="openrouter_tts_stream_bytes" type="checkbox"/>
+                <span>Stream audio while it generates</span>
+            </label>
+            <small>Requests PCM audio and starts playing it as it arrives, in a single request, so the tone stays consistent. Overrides the output format. Playback may have tiny seams between pieces.</small>
             <label class="checkbox_label" for="openrouter_tts_stream_chunks">
                 <input id="openrouter_tts_stream_chunks" type="checkbox"/>
-                <span>Stream by sentence</span>
+                <span>Stream by sentence (fallback)</span>
             </label>
-            <small>Splits long text into sentences and starts playing the first one while the rest are generated. Same total cost; voice tone may vary slightly between chunks.</small>
+            <small>Used when the option above is off: splits text into sentences, generated separately. Voice tone may vary between chunks.</small>
             <label for="openrouter_tts_chunk_chars">Max chunk size (characters)</label>
             <input id="openrouter_tts_chunk_chars" type="number" class="text_pole" min="80" max="2000" step="10" placeholder="${DEFAULT_MAX_CHUNK_CHARS}"/>
             <label for="openrouter_tts_speed">Speed</label>
@@ -105,12 +119,20 @@ class OpenRouterTtsProvider {
         $('#openrouter_tts_api_key, #openrouter_tts_model, #openrouter_tts_voices').on('input', () => this.onSettingsChange());
         this.loadSpeedAndProviderOptions();
         this.loadFormatSettings();
-        this.settings.streamChunks = this.settings.streamChunks !== false;
+        this.settings.streamBytes = this.settings.streamBytes !== false;
+        this.settings.streamChunks = this.settings.streamChunks === true;
+        this.settings.narratorVoice = String(this.settings.narratorVoice ?? '');
+        $('#openrouter_tts_stream_bytes').prop('checked', this.settings.streamBytes);
+        $('#openrouter_tts_narrator_voice').on('change', () => {
+            this.settings.narratorVoice = String($('#openrouter_tts_narrator_voice').val() ?? '');
+            saveTtsProviderSettings();
+        });
         const chunkChars = Number(this.settings.chunkChars);
         this.settings.chunkChars = Number.isFinite(chunkChars) && chunkChars >= 80 ? Math.min(2000, chunkChars) : DEFAULT_MAX_CHUNK_CHARS;
         $('#openrouter_tts_stream_chunks').prop('checked', this.settings.streamChunks);
         $('#openrouter_tts_chunk_chars').val(this.settings.chunkChars);
-        $('#openrouter_tts_stream_chunks, #openrouter_tts_chunk_chars').on('change', () => {
+        $('#openrouter_tts_stream_bytes, #openrouter_tts_stream_chunks, #openrouter_tts_chunk_chars').on('change', () => {
+            this.settings.streamBytes = $('#openrouter_tts_stream_bytes').prop('checked');
             this.settings.streamChunks = $('#openrouter_tts_stream_chunks').prop('checked');
             const value = Number($('#openrouter_tts_chunk_chars').val());
             this.settings.chunkChars = Number.isFinite(value) && value >= 80 ? Math.min(2000, value) : DEFAULT_MAX_CHUNK_CHARS;
@@ -132,6 +154,7 @@ class OpenRouterTtsProvider {
         if (previousModel !== this.settings.model) {
             this.renderModelControls();
             this.voices = await this.fetchTtsVoiceObjects();
+            this.renderNarratorVoice();
             await initVoiceMap();
         }
     }
@@ -140,12 +163,30 @@ class OpenRouterTtsProvider {
         await this.loadModels();
         this.renderModelControls();
         this.voices = await this.fetchTtsVoiceObjects();
+        this.renderNarratorVoice();
     }
 
     async onRefreshClick() {
         await this.loadModels({ force: true });
         this.renderModelControls();
         this.voices = await this.fetchTtsVoiceObjects();
+        this.renderNarratorVoice();
+    }
+
+    /**
+     * Fill the narrator voice dropdown from the current voices, keeping the saved choice.
+     */
+    renderNarratorVoice() {
+        const select = $('#openrouter_tts_narrator_voice');
+        select.empty().append(new Option('None (character voice for everything)', ''));
+        const saved = this.settings.narratorVoice;
+        if (saved && !this.voices.some(v => v.voice_id === saved)) {
+            select.append(new Option(`${saved} (not available for this model)`, saved));
+        }
+        for (const voice of this.voices) {
+            select.append(new Option(voice.name, voice.voice_id));
+        }
+        select.val(saved);
     }
 
     dispose() {
@@ -180,16 +221,97 @@ class OpenRouterTtsProvider {
      * @returns {Promise<Response>} MP3 audio response
      */
     async generateTts(text, voiceId) {
-        const chunks = this.settings.streamChunks
-            ? splitIntoChunks(text, { maxChars: this.settings.chunkChars })
-            : [text];
-        if (chunks.length <= 1) {
-            return await this.synthesizeChunk(text, voiceId);
+        if (this.voices.length === 0) {
+            this.voices = await this.fetchTtsVoiceObjects();
         }
-        // Async generator: SillyTavern queues each chunk for playback as it arrives, so the
-        // first sentence plays while later ones are still being generated (up to 2 in flight).
-        const chunkStream = mapOrdered(chunks, chunk => this.synthesizeChunk(chunk, voiceId), 2);
-        return chunkStream;
+        const characterVoice = this.getRequestVoice(voiceId);
+        const narratorId = this.settings.narratorVoice;
+        const useNarrator = Boolean(narratorId) && narratorId !== voiceId && this.voices.some(v => v.voice_id === narratorId);
+
+        // Multi-speaker: quoted speech in the character's voice, the rest in the narrator's, as turns.
+        const turns = useNarrator ? splitNarration(text, characterVoice, this.getRequestVoice(narratorId)) : null;
+        const request = turns ? this.turnsToRequest(turns, characterVoice) : { input: text, voice: characterVoice };
+
+        if (this.settings.streamBytes) {
+            // One request; audio is handed to SillyTavern in pieces as the response body arrives.
+            return this.guardStream(await this.runRequest(() => this.client.synthesizeStream({ ...this.baseSynthesisOptions(), ...request })));
+        }
+
+        if (this.settings.streamChunks) {
+            const maxChars = this.settings.chunkChars;
+            const units = turns
+                ? groupTurns(turns, { maxChars }).map(group => this.turnsToRequest(group, characterVoice))
+                : splitIntoChunks(text, { maxChars }).map(chunk => ({ input: chunk, voice: characterVoice }));
+            if (units.length > 1) {
+                // Async generator: SillyTavern queues each chunk as it arrives (up to 2 requests in flight).
+                return mapOrdered(units, unit => this.synthesizeRequest(unit), 2);
+            }
+        }
+        return await this.synthesizeRequest(request);
+    }
+
+    /**
+     * @param {Array<{ text: string, voice?: string }>} turns
+     * @param {string | undefined} topVoice Voice for turns that name none
+     * @returns {{ input: string | Array<{ text: string, voice?: string }>, voice: string | undefined }}
+     */
+    turnsToRequest(turns, topVoice) {
+        if (turns.length === 1) {
+            return { input: turns[0].text, voice: turns[0].voice ?? topVoice };
+        }
+        return { input: turns, voice: topVoice };
+    }
+
+    /** @returns {object} Request options shared by every synthesis call */
+    baseSynthesisOptions() {
+        return {
+            apiKey: this.settings.apiKey,
+            model: this.settings.model,
+            speed: this.settings.speed,
+            providerOptions: this.getProviderOptions(),
+            pcmSampleRate: this.settings.pcmSampleRate,
+        };
+    }
+
+    /**
+     * Run a request, reporting any failure to the user before rethrowing.
+     * @template T
+     * @param {() => Promise<T>} run
+     * @returns {Promise<T>}
+     */
+    async runRequest(run) {
+        try {
+            return await run();
+        } catch (error) {
+            this.reportError(error);
+            throw error;
+        }
+    }
+
+    /**
+     * Pass an audio stream through, reporting a failure partway through it.
+     * @param {AsyncGenerator<Response>} stream
+     * @returns {AsyncGenerator<Response>}
+     */
+    async *guardStream(stream) {
+        try {
+            yield* stream;
+        } catch (error) {
+            this.reportError(error);
+            throw error;
+        }
+    }
+
+    /**
+     * @param {{ input: string | Array<{ text: string, voice?: string }>, voice?: string }} request
+     * @returns {Promise<Response>} Audio response
+     */
+    async synthesizeRequest(request) {
+        return await this.runRequest(() => this.client.synthesize({
+            ...this.baseSynthesisOptions(),
+            ...request,
+            format: this.settings.responseFormat,
+        }));
     }
 
     /**
@@ -198,21 +320,7 @@ class OpenRouterTtsProvider {
      * @returns {Promise<Response>} Audio response
      */
     async synthesizeChunk(text, voiceId) {
-        try {
-            return await this.client.synthesize({
-                apiKey: this.settings.apiKey,
-                model: this.settings.model,
-                input: text,
-                voice: this.getRequestVoice(voiceId),
-                speed: this.settings.speed,
-                providerOptions: this.getProviderOptions(),
-                format: this.settings.responseFormat,
-                pcmSampleRate: this.settings.pcmSampleRate,
-            });
-        } catch (error) {
-            this.reportError(error);
-            throw error;
-        }
+        return await this.synthesizeRequest({ input: text, voice: this.getRequestVoice(voiceId) });
     }
 
     async previewTtsVoice(voiceId) {

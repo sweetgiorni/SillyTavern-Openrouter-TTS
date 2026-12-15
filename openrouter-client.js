@@ -85,30 +85,8 @@ export function createOpenRouterClient({
             throw new OpenRouterError('No OpenRouter model selected.', { code: 'missing_model' });
         }
 
-        const body = {
-            model,
-            input: input ?? '',
-            response_format: format || 'mp3',
-        };
-        if (voice) {
-            body.voice = voice;
-        }
-        if (typeof speed === 'number' && Number.isFinite(speed) && speed !== 1) {
-            body.speed = clampSpeed(speed);
-        }
-        if (isPlainObject(providerOptions)) {
-            body.provider = providerOptions;
-        }
-
-        const init = {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                ...ATTRIBUTION_HEADERS,
-            },
-            body: JSON.stringify(body),
-        };
+        const body = buildSpeechBody({ model, input, voice, speed, providerOptions, format });
+        const init = buildInit(apiKey, body);
 
         return await withRetries(() => withTimeout(timeoutMs, async signal => {
             let response;
@@ -129,6 +107,104 @@ export function createOpenRouterClient({
 
             return await toPlayableResponse(response, { format: body.response_format, pcmSampleRate });
         }), retryOptions);
+    }
+
+    /**
+     * Synthesize speech as headerless PCM and hand it out while it is still being generated.
+     * The HTTP response body is read incrementally; every ~`firstChunkMs` (first) / `chunkMs`
+     * (later) of audio is wrapped as a WAV `Response`. Retries apply only until the response
+     * headers arrive. If the server answers with a non-PCM container, the whole body is
+     * buffered and yielded as one response instead.
+     * @param {object} request Same fields as `synthesize`, minus `format` (always pcm)
+     * @param {number} [request.firstChunkMs] Audio length of the first piece, in milliseconds
+     * @param {number} [request.chunkMs] Audio length of later pieces, in milliseconds
+     * @returns {Promise<AsyncGenerator<Response>>}
+     * @throws {OpenRouterError} On HTTP errors (after retries), timeouts, network errors or empty audio
+     */
+    async function synthesizeStream({ apiKey, model, input, voice, speed, providerOptions, pcmSampleRate = DEFAULT_PCM_SAMPLE_RATE, firstChunkMs = DEFAULT_FIRST_STREAM_MS, chunkMs = DEFAULT_STREAM_CHUNK_MS }) {
+        if (!apiKey) {
+            throw new OpenRouterError('No OpenRouter API key configured.', { code: 'missing_key' });
+        }
+        if (!model) {
+            throw new OpenRouterError('No OpenRouter model selected.', { code: 'missing_model' });
+        }
+
+        const body = buildSpeechBody({ model, input, voice, speed, providerOptions, format: 'pcm' });
+        const init = buildInit(apiKey, body);
+        const startedAt = Date.now();
+
+        const response = await withRetries(() => withTimeout(timeoutMs, async signal => {
+            let res;
+            try {
+                res = await doFetch(`${base}/audio/speech`, { ...init, signal });
+            } catch (error) {
+                throw networkError(error);
+            }
+            if (!res.ok) {
+                throw await httpError(res, now);
+            }
+            return res;
+        }), retryOptions);
+
+        const contentType = parseAudioContentType(response.headers.get('Content-Type'));
+        const declared = MIME_FORMAT[contentType.mime];
+        console.debug(`OpenRouter TTS: stream headers after ${Date.now() - startedAt} ms (Content-Type "${contentType.mime || 'none'}")`);
+
+        if (!response.body || (declared && declared !== 'pcm')) {
+            // Not streamable PCM: fall back to one buffered, validated response.
+            const playable = await toPlayableResponse(response, { format: undefined, pcmSampleRate });
+            return (async function* () { yield playable; })();
+        }
+
+        const fallbackRate = Number(pcmSampleRate);
+        const sampleRate = contentType.rate
+            ?? (Number.isInteger(fallbackRate) && fallbackRate > 0 ? fallbackRate : DEFAULT_PCM_SAMPLE_RATE);
+        const channels = contentType.channels ?? 1;
+        const frameBytes = channels * 2;
+        const bytesFor = ms => Math.max(frameBytes, Math.floor(sampleRate * ms / 1000) * frameBytes);
+
+        return (async function* () {
+            const reader = response.body.getReader();
+            let pending = new Uint8Array(0);
+            let emitted = 0;
+            let first = true;
+            const wav = bytes => new Response(pcmToWav(bytes, { sampleRate, channels }), { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+            try {
+                while (true) {
+                    let result;
+                    try {
+                        result = await reader.read();
+                    } catch (error) {
+                        throw networkError(error);
+                    }
+                    if (result.done) {
+                        break;
+                    }
+                    if (first) {
+                        console.debug(`OpenRouter TTS: first audio bytes after ${Date.now() - startedAt} ms`);
+                    }
+                    pending = concatBytes(pending, result.value);
+                    const target = bytesFor(first ? firstChunkMs : chunkMs);
+                    if (pending.length >= target) {
+                        const size = pending.length - (pending.length % frameBytes);
+                        yield wav(pending.subarray(0, size));
+                        emitted += size;
+                        pending = pending.slice(size);
+                        first = false;
+                    }
+                }
+                const tail = pending.length - (pending.length % frameBytes);
+                if (tail > 0) {
+                    yield wav(pending.subarray(0, tail));
+                    emitted += tail;
+                }
+                if (emitted === 0) {
+                    throw new OpenRouterError('OpenRouter returned no audio.', { status: response.status, code: 'empty_audio' });
+                }
+            } finally {
+                reader.cancel().catch(() => { /* already closed */ });
+            }
+        })();
     }
 
     //#####################//
@@ -171,7 +247,141 @@ export function createOpenRouterClient({
         return parseSpeechModels(json);
     }
 
-    return { synthesize, listSpeechModels };
+    return { synthesize, synthesizeStream, listSpeechModels };
+}
+
+/** Audio length of the first streamed piece: short, so playback starts quickly. */
+export const DEFAULT_FIRST_STREAM_MS = 1000;
+
+/** Audio length of later streamed pieces: longer, so there are fewer seams. */
+export const DEFAULT_STREAM_CHUNK_MS = 4000;
+
+/**
+ * @param {Uint8Array} a
+ * @param {Uint8Array} b
+ * @returns {Uint8Array} a followed by b
+ */
+function concatBytes(a, b) {
+    if (a.length === 0) {
+        return b;
+    }
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+}
+
+/**
+ * Build the JSON body for POST /audio/speech.
+ * @param {object} request
+ * @param {string | Array<{ text: string, voice?: string }>} request.input Text, or a list of turns for multi-speaker models
+ * @returns {object}
+ */
+function buildSpeechBody({ model, input, voice, speed, providerOptions, format }) {
+    const body = {
+        model,
+        input: Array.isArray(input)
+            ? input.map(turn => (turn.voice ? { text: turn.text, voice: turn.voice } : { text: turn.text }))
+            : (input ?? ''),
+        response_format: format || 'mp3',
+    };
+    if (voice) {
+        body.voice = voice;
+    }
+    if (typeof speed === 'number' && Number.isFinite(speed) && speed !== 1) {
+        body.speed = clampSpeed(speed);
+    }
+    if (isPlainObject(providerOptions)) {
+        body.provider = providerOptions;
+    }
+    return body;
+}
+
+/**
+ * @param {string} apiKey
+ * @param {object} body
+ * @returns {RequestInit}
+ */
+function buildInit(apiKey, body) {
+    return {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            ...ATTRIBUTION_HEADERS,
+        },
+        body: JSON.stringify(body),
+    };
+}
+
+//##########################################//
+//  Narrator / character turns (multi-speaker) //
+//##########################################//
+
+const QUOTE_PAIRS = /"[^"]*"|“[^”]*”|«[^»]*»|「[^」]*」|『[^』]*』|＂[^＂]*＂/g;
+
+/**
+ * Split a message into quoted speech (character voice) and everything else (narrator voice).
+ * Quote marks are dropped from dialogue turns; adjacent turns with the same voice are merged
+ * and empty ones removed.
+ * @param {string} text
+ * @param {string | undefined} characterVoice Voice for quoted speech
+ * @param {string | undefined} narratorVoice Voice for the rest
+ * @returns {Array<{ text: string, voice: string | undefined }>}
+ */
+export function splitNarration(text, characterVoice, narratorVoice) {
+    const source = String(text ?? '');
+    const turns = [];
+    const push = (part, voice) => {
+        const clean = part.trim();
+        if (!clean || !/[\p{L}\p{N}]/u.test(clean)) {
+            return;
+        }
+        const last = turns[turns.length - 1];
+        if (last && last.voice === voice) {
+            last.text += ` ${clean}`;
+        } else {
+            turns.push({ text: clean, voice });
+        }
+    };
+
+    let index = 0;
+    for (const match of source.matchAll(QUOTE_PAIRS)) {
+        push(source.slice(index, match.index), narratorVoice);
+        push(match[0].slice(1, -1), characterVoice);
+        index = match.index + match[0].length;
+    }
+    push(source.slice(index), narratorVoice);
+    return turns;
+}
+
+/**
+ * Cut turns into request-sized groups for sentence-chunk mode: each turn's text is split into
+ * sentence chunks, then consecutive chunks are packed into groups of up to `maxChars`.
+ * @param {Array<{ text: string, voice?: string }>} turns
+ * @param {object} [options] Same as `splitIntoChunks`
+ * @returns {Array<Array<{ text: string, voice?: string }>>}
+ */
+export function groupTurns(turns, { firstChars = DEFAULT_FIRST_CHUNK_CHARS, maxChars = DEFAULT_MAX_CHUNK_CHARS } = {}) {
+    const groups = [];
+    let current = [];
+    let size = 0;
+    for (const turn of turns) {
+        for (const text of splitIntoChunks(turn.text, { firstChars, maxChars })) {
+            const limit = groups.length === 0 ? firstChars : maxChars;
+            if (current.length > 0 && size + text.length > limit) {
+                groups.push(current);
+                current = [];
+                size = 0;
+            }
+            current.push({ text, voice: turn.voice });
+            size += text.length;
+        }
+    }
+    if (current.length > 0) {
+        groups.push(current);
+    }
+    return groups;
 }
 
 /**
