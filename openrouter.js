@@ -1,5 +1,7 @@
+import { extension_settings } from '../../../extensions.js';
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from '../../tts/index.js';
-import { DEFAULT_MAX_CHUNK_CHARS, groupTurns, mapOrdered, splitIntoChunks, splitNarration, buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, voiceForRequest } from './openrouter-client.js';
+import { GaplessPlayer } from './gapless-player.js';
+import { DEFAULT_MAX_CHUNK_CHARS, groupTurns, mapOrdered, splitIntoChunks, splitNarration, buildVoiceIds, clampSpeed, createOpenRouterClient, DEFAULT_PCM_SAMPLE_RATE, DEFAULT_SPEED, DEFAULT_VOICE_ID, formatPricePer1kChars, guessLanguage, MAX_SPEED, migrateCustomVoices, MIN_SPEED, OpenRouterError, OUTPUT_FORMATS, parseProviderOptions, pcmToWav, voiceForRequest } from './openrouter-client.js';
 
 export { OpenRouterTtsProvider };
 
@@ -16,6 +18,7 @@ class OpenRouterTtsProvider {
     separator = ' . ';
     audioElement = document.createElement('audio');
     client = createOpenRouterClient();
+    player = new GaplessPlayer();
     /** @type {import('./openrouter-client.js').SpeechModel[] | null} Speech model catalogue, cached per session; null until loaded or after a failure */
     models = null;
     /** @type {string} Why the last catalogue fetch failed, if it did */
@@ -33,6 +36,7 @@ class OpenRouterTtsProvider {
         speed: DEFAULT_SPEED,
         providerOptions: '',
         streamBytes: true,
+        gaplessPlayback: true,
         streamChunks: false,
         chunkChars: DEFAULT_MAX_CHUNK_CHARS,
         narratorVoice: '',
@@ -80,6 +84,11 @@ class OpenRouterTtsProvider {
                 <span>Stream audio while it generates</span>
             </label>
             <small>Requests PCM audio and starts playing it as it arrives, in a single request, so the tone stays consistent. Overrides the output format. Playback may have tiny seams between pieces.</small>
+            <label class="checkbox_label" for="openrouter_tts_gapless">
+                <input id="openrouter_tts_gapless" type="checkbox"/>
+                <span>Gapless playback</span>
+            </label>
+            <small>Plays streamed audio from the extension so there are no gaps between pieces. Turn off if audio misbehaves (e.g. stop button, lip-sync or other extensions that read TTS audio).</small>
             <label class="checkbox_label" for="openrouter_tts_stream_chunks">
                 <input id="openrouter_tts_stream_chunks" type="checkbox"/>
                 <span>Stream by sentence (fallback)</span>
@@ -123,6 +132,8 @@ class OpenRouterTtsProvider {
         this.settings.streamChunks = this.settings.streamChunks === true;
         this.settings.narratorVoice = String(this.settings.narratorVoice ?? '');
         $('#openrouter_tts_stream_bytes').prop('checked', this.settings.streamBytes);
+        this.settings.gaplessPlayback = this.settings.gaplessPlayback !== false;
+        $('#openrouter_tts_gapless').prop('checked', this.settings.gaplessPlayback);
         $('#openrouter_tts_narrator_voice').on('change', () => {
             this.settings.narratorVoice = String($('#openrouter_tts_narrator_voice').val() ?? '');
             saveTtsProviderSettings();
@@ -131,8 +142,9 @@ class OpenRouterTtsProvider {
         this.settings.chunkChars = Number.isFinite(chunkChars) && chunkChars >= 80 ? Math.min(2000, chunkChars) : DEFAULT_MAX_CHUNK_CHARS;
         $('#openrouter_tts_stream_chunks').prop('checked', this.settings.streamChunks);
         $('#openrouter_tts_chunk_chars').val(this.settings.chunkChars);
-        $('#openrouter_tts_stream_bytes, #openrouter_tts_stream_chunks, #openrouter_tts_chunk_chars').on('change', () => {
+        $('#openrouter_tts_stream_bytes, #openrouter_tts_gapless, #openrouter_tts_stream_chunks, #openrouter_tts_chunk_chars').on('change', () => {
             this.settings.streamBytes = $('#openrouter_tts_stream_bytes').prop('checked');
+            this.settings.gaplessPlayback = $('#openrouter_tts_gapless').prop('checked');
             this.settings.streamChunks = $('#openrouter_tts_stream_chunks').prop('checked');
             const value = Number($('#openrouter_tts_chunk_chars').val());
             this.settings.chunkChars = Number.isFinite(value) && value >= 80 ? Math.min(2000, value) : DEFAULT_MAX_CHUNK_CHARS;
@@ -190,6 +202,7 @@ class OpenRouterTtsProvider {
     }
 
     dispose() {
+        this.player.stop();
         this.audioElement.pause();
         this.audioElement.removeAttribute('src');
     }
@@ -237,7 +250,8 @@ class OpenRouterTtsProvider {
 
         if (this.settings.streamBytes) {
             // One request; audio is handed to SillyTavern in pieces as the response body arrives.
-            return this.guardStream(await this.runRequest(() => this.client.synthesizeStream({ ...this.baseSynthesisOptions(), ...request })));
+            const stream = this.guardStream(await this.runRequest(() => this.client.synthesizeStream({ ...this.baseSynthesisOptions(), ...request })));
+            return this.settings.gaplessPlayback ? this.playGapless(stream) : stream;
         }
 
         if (this.settings.streamChunks) {
@@ -251,6 +265,55 @@ class OpenRouterTtsProvider {
             }
         }
         return await this.synthesizeRequest(request);
+    }
+
+    /**
+     * Play streamed pieces gaplessly through Web Audio instead of SillyTavern's clip queue.
+     * Nothing is yielded to SillyTavern until playback has finished, so its job queue stays in
+     * order (the next message waits for this one) and its stop button stays lit. A short silent
+     * clip is yielded at the end so SillyTavern considers the job complete. Pressing SillyTavern's
+     * stop button (which clears the audio element's src) stops playback.
+     * @param {AsyncGenerator<Response>} stream
+     * @returns {AsyncGenerator<Response>}
+     */
+    async *playGapless(stream) {
+        const player = this.player;
+        await player.start();
+
+        const coreAudio = document.getElementById('tts_audio');
+        const watcher = coreAudio
+            ? new MutationObserver(records => {
+                if (records.some(record => coreAudio.getAttribute('src') === '' && record.attributeName === 'src')) {
+                    player.stop();
+                }
+            })
+            : null;
+        watcher?.observe(coreAudio, { attributes: true, attributeFilter: ['src'] });
+
+        let completed = false;
+        try {
+            const rate = Number(extension_settings?.tts?.playback_rate) || 1;
+            for await (const piece of stream) {
+                if (player.stopped) {
+                    break;
+                }
+                await player.enqueue(piece, rate);
+            }
+            await player.drain();
+            completed = true;
+        } finally {
+            watcher?.disconnect();
+            if (!completed) {
+                player.stop();
+            }
+            if (player.stopped) {
+                await stream.return?.();
+            }
+        }
+
+        if (!player.stopped) {
+            yield new Response(pcmToWav(new Uint8Array(4800), { sampleRate: 24000 }), { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+        }
     }
 
     /**
