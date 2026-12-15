@@ -7,8 +7,8 @@ export { OpenRouterTtsProvider };
 
 const LOG_PREFIX = 'OpenRouter TTS:';
 const CATALOGUE_TIMEOUT_MS = 15000;
-/** Gapless playback ends its job this long before the audio does, so the next request overlaps it. */
-const GAPLESS_LEAD_SECONDS = 3;
+/** Gapless playback ends its job when this much audio is left, so the next request is already buffered by the time it runs out (and later messages are not generated far ahead). */
+const GAPLESS_LEAD_SECONDS = 10;
 
 /**
  * TTS provider for OpenRouter's speech models (POST /api/v1/audio/speech).
