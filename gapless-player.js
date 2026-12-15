@@ -24,9 +24,12 @@ export class GaplessPlayer {
      * @returns {Promise<void>}
      */
     async start() {
-        this.stopped = false;
-        this.nextTime = 0;
         this.ctx ??= new AudioContext();
+        // Keep the schedule when earlier audio is still playing, so the next job queues behind it.
+        if (this.stopped || this.ctx.currentTime >= this.nextTime) {
+            this.nextTime = 0;
+        }
+        this.stopped = false;
         if (this.ctx.state === 'suspended') {
             await this.ctx.resume();
         }
@@ -72,11 +75,14 @@ export class GaplessPlayer {
     }
 
     /**
-     * Resolve once everything scheduled has finished playing (or playback was stopped).
+     * Resolve once no more than `leadSeconds` of scheduled audio is left to play (or playback
+     * was stopped). Finishing a little early lets the next job's request start in time to
+     * be ready when this audio ends.
+     * @param {number} [leadSeconds]
      * @returns {Promise<void>}
      */
-    async drain() {
-        while (!this.stopped && this.ctx.currentTime < this.nextTime) {
+    async drain(leadSeconds = 0) {
+        while (!this.stopped && this.ctx.currentTime < this.nextTime - leadSeconds) {
             await new Promise(resolve => setTimeout(resolve, 50));
         }
     }

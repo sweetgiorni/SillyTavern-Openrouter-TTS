@@ -7,6 +7,8 @@ export { OpenRouterTtsProvider };
 
 const LOG_PREFIX = 'OpenRouter TTS:';
 const CATALOGUE_TIMEOUT_MS = 15000;
+/** Gapless playback ends its job this long before the audio does, so the next request overlaps it. */
+const GAPLESS_LEAD_SECONDS = 3;
 
 /**
  * TTS provider for OpenRouter's speech models (POST /api/v1/audio/speech).
@@ -19,6 +21,8 @@ class OpenRouterTtsProvider {
     audioElement = document.createElement('audio');
     client = createOpenRouterClient();
     player = new GaplessPlayer();
+    /** @type {MutationObserver | null} */
+    stopWatcher = null;
     /** @type {import('./openrouter-client.js').SpeechModel[] | null} Speech model catalogue, cached per session; null until loaded or after a failure */
     models = null;
     /** @type {string} Why the last catalogue fetch failed, if it did */
@@ -203,6 +207,8 @@ class OpenRouterTtsProvider {
 
     dispose() {
         this.player.stop();
+        this.stopWatcher?.disconnect();
+        this.stopWatcher = null;
         this.audioElement.pause();
         this.audioElement.removeAttribute('src');
     }
@@ -268,6 +274,22 @@ class OpenRouterTtsProvider {
     }
 
     /**
+     * Stop gapless playback when SillyTavern's stop/reset clears its audio element (once per page).
+     */
+    watchCoreStop() {
+        const coreAudio = document.getElementById('tts_audio');
+        if (this.stopWatcher || !coreAudio) {
+            return;
+        }
+        this.stopWatcher = new MutationObserver(() => {
+            if (coreAudio.getAttribute('src') === '') {
+                this.player.stop();
+            }
+        });
+        this.stopWatcher.observe(coreAudio, { attributes: true, attributeFilter: ['src'] });
+    }
+
+    /**
      * Play streamed pieces gaplessly through Web Audio instead of SillyTavern's clip queue.
      * Nothing is yielded to SillyTavern until playback has finished, so its job queue stays in
      * order (the next message waits for this one) and its stop button stays lit. A short silent
@@ -280,15 +302,7 @@ class OpenRouterTtsProvider {
         const player = this.player;
         await player.start();
 
-        const coreAudio = document.getElementById('tts_audio');
-        const watcher = coreAudio
-            ? new MutationObserver(records => {
-                if (records.some(record => coreAudio.getAttribute('src') === '' && record.attributeName === 'src')) {
-                    player.stop();
-                }
-            })
-            : null;
-        watcher?.observe(coreAudio, { attributes: true, attributeFilter: ['src'] });
+        this.watchCoreStop();
 
         let completed = false;
         try {
@@ -299,10 +313,10 @@ class OpenRouterTtsProvider {
                 }
                 await player.enqueue(piece, rate);
             }
-            await player.drain();
+            // Finish while a few seconds of audio remain, so the next message's request overlaps playback.
+            await player.drain(GAPLESS_LEAD_SECONDS);
             completed = true;
         } finally {
-            watcher?.disconnect();
             if (!completed) {
                 player.stop();
             }
