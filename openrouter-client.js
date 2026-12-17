@@ -168,6 +168,7 @@ export function createOpenRouterClient({
             let pending = new Uint8Array(0);
             let emitted = 0;
             let first = true;
+            let firstByteMs;
             const wav = bytes => new Response(pcmToWav(bytes, { sampleRate, channels }), { status: 200, headers: { 'Content-Type': 'audio/wav' } });
             try {
                 while (true) {
@@ -180,8 +181,9 @@ export function createOpenRouterClient({
                     if (result.done) {
                         break;
                     }
-                    if (first) {
-                        console.debug(`OpenRouter TTS: first audio bytes after ${Date.now() - startedAt} ms`);
+                    if (firstByteMs === undefined) {
+                        firstByteMs = Date.now() - startedAt;
+                        console.debug(`OpenRouter TTS: first audio bytes after ${firstByteMs} ms`);
                     }
                     pending = concatBytes(pending, result.value);
                     const target = bytesFor(first ? firstChunkMs : chunkMs);
@@ -198,6 +200,8 @@ export function createOpenRouterClient({
                     yield wav(pending.subarray(0, tail));
                     emitted += tail;
                 }
+                const audioSeconds = (emitted / frameBytes / sampleRate).toFixed(1);
+                console.debug(`OpenRouter TTS: last audio bytes after ${Date.now() - startedAt} ms (first after ${firstByteMs} ms, ${audioSeconds} s of audio)`);
                 if (emitted === 0) {
                     throw new OpenRouterError('OpenRouter returned no audio.', { status: response.status, code: 'empty_audio' });
                 }
